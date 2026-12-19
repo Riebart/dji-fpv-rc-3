@@ -21,21 +21,34 @@ jobs:
       ANDROID_NDK_VERSION: r27c
       ANDROID_API_LEVEL: 29
       TARGET_TRIPLE: aarch64-linux-android
+      NDK_DIR: ${{ runner.tool_cache }}/android-ndk-r27c
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Android NDK
-        uses: android-actions/setup-ndk@v3
+      - name: Cache Android NDK
+        id: cache-ndk
+        uses: actions/cache@v4
         with:
-          ndk-version: ${{ env.ANDROID_NDK_VERSION }}
-          cache: true
+          path: ${{ env.NDK_DIR }}
+          key: ndk-${{ env.ANDROID_NDK_VERSION }}-linux-x86_64
+
+      - name: Download and extract Android NDK
+        if: steps.cache-ndk.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          ZIP_URL="https://dl.google.com/android/repository/android-ndk-${ANDROID_NDK_VERSION}-linux.zip"
+          curl -fsSL "$ZIP_URL" -o /tmp/ndk.zip
+          mkdir -p "${{ runner.tool_cache }}/ndk-extract"
+          unzip -q /tmp/ndk.zip -d "${{ runner.tool_cache }}/ndk-extract"
+          mv "${{ runner.tool_cache }}/ndk-extract/android-ndk-${ANDROID_NDK_VERSION}" "${NDK_DIR}"
+          rm -rf /tmp/ndk.zip "${{ runner.tool_cache }}/ndk-extract"
 
       - name: Compile duss_ptrace_tap for aarch64 Android
         run: |
           set -euo pipefail
-          TOOLCHAIN="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          TOOLCHAIN="${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin"
           CC="${TOOLCHAIN}/${TARGET_TRIPLE}${ANDROID_API_LEVEL}-clang"
 
           mkdir -p build
