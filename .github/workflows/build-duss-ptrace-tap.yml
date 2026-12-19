@@ -21,7 +21,7 @@ jobs:
       ANDROID_NDK_VERSION: r27c
       ANDROID_API_LEVEL: 29
       TARGET_TRIPLE: aarch64-linux-android
-      NDK_DIR: ${{ runner.tool_cache }}/android-ndk-r27c
+      NDK_DIR: android-ndk-r27c
 
     steps:
       - name: Checkout repository
@@ -40,10 +40,11 @@ jobs:
           set -euo pipefail
           ZIP_URL="https://dl.google.com/android/repository/android-ndk-${ANDROID_NDK_VERSION}-linux.zip"
           curl -fsSL "$ZIP_URL" -o /tmp/ndk.zip
-          mkdir -p "${{ runner.tool_cache }}/ndk-extract"
-          unzip -q /tmp/ndk.zip -d "${{ runner.tool_cache }}/ndk-extract"
-          mv "${{ runner.tool_cache }}/ndk-extract/android-ndk-${ANDROID_NDK_VERSION}" "${NDK_DIR}"
-          rm -rf /tmp/ndk.zip "${{ runner.tool_cache }}/ndk-extract"
+          mkdir -p /tmp/ndk-extract
+          unzip -q /tmp/ndk.zip -d /tmp/ndk-extract
+          rm -rf "${NDK_DIR}"
+          mv "/tmp/ndk-extract/android-ndk-${ANDROID_NDK_VERSION}" "${NDK_DIR}"
+          rm -rf /tmp/ndk.zip /tmp/ndk-extract
 
       - name: Compile duss_ptrace_tap for aarch64 Android
         run: |
