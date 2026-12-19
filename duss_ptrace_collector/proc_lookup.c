@@ -132,7 +132,7 @@ int find_fd_for_inode(pid_t pid, const char *inode) {
     int result = -1;
     while ((ent = readdir(d)) != NULL) {
         if (!isdigit((unsigned char)ent->d_name[0])) continue;
-        char linkpath[320], target[256];
+        char linkpath[512], target[256];
         snprintf(linkpath, sizeof(linkpath), "%s/%s", dirpath, ent->d_name);
         ssize_t n = readlink(linkpath, target, sizeof(target) - 1);
         if (n <= 0) continue;
