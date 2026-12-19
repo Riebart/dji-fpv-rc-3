@@ -1,0 +1,59 @@
+name: Build DUSS ptrace tap (aarch64 Android)
+
+on:
+  push:
+    paths:
+      - 'duss_ptrace_tap.c'
+      - '.github/workflows/build-duss-ptrace-tap.yml'
+  pull_request:
+    paths:
+      - 'duss_ptrace_tap.c'
+      - '.github/workflows/build-duss-ptrace-tap.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-android-aarch64:
+    runs-on: ubuntu-latest
+    env:
+      ANDROID_NDK_VERSION: r27c
+      ANDROID_API_LEVEL: 29
+      TARGET_TRIPLE: aarch64-linux-android
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Android NDK
+        uses: android-actions/setup-ndk@v3
+        with:
+          ndk-version: ${{ env.ANDROID_NDK_VERSION }}
+          cache: true
+
+      - name: Compile duss_ptrace_tap for aarch64 Android
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CC="${TOOLCHAIN}/${TARGET_TRIPLE}${ANDROID_API_LEVEL}-clang"
+
+          mkdir -p build
+          "$CC" \
+            -O2 \
+            -Wall \
+            -Wextra \
+            -pie \
+            duss_ptrace_tap.c \
+            -lm \
+            -o build/duss_ptrace_tap
+
+          file build/duss_ptrace_tap
+          "${TOOLCHAIN}/llvm-readelf" -h build/duss_ptrace_tap | grep -E 'Class|Data|Machine|Type'
+
+      - name: Upload aarch64 binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: duss_ptrace_tap-android-aarch64
+          path: build/duss_ptrace_tap
+          if-no-files-found: error
