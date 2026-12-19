@@ -1,0 +1,57 @@
+{
+  "default_min_unique": 2,
+  "default_min_span": 1,
+  "captures": {
+    "3pos_flip_l.bin.xz": {
+      "expected_active": ["l_3pos"],
+      "min_unique": 2
+    },
+    "3pos_flip_r.bin.xz": {
+      "expected_active": ["r_3pos_raw"],
+      "min_unique": 2
+    },
+    "l_shoulder.bin.xz": {
+      "expected_active": ["l_shoulder"],
+      "min_unique": 2
+    },
+    "pitch.bin.xz": {
+      "expected_active": ["pitch"],
+      "min_span": 16
+    },
+    "r_shoulder_10x.bin.xz": {
+      "expected_active": ["r_shoulder"],
+      "min_unique": 2
+    },
+    "r_trigger_10x.bin.xz": {
+      "expected_active": ["r_shoulder"],
+      "strict": false,
+      "notes": "Right trigger is currently unmapped within the data structure; failure is expected."
+    },
+    "r_trigger_10x_2.bin.xz": {
+      "expected_active": ["r_shoulder"],
+      "strict": false,
+      "notes": "Right trigger is currently unmapped within the data structure; failure is expected."
+    },
+    "roll.bin.xz": {
+      "expected_active": ["roll"],
+      "min_span": 16
+    },
+    "throttle.bin.xz": {
+      "expected_active": ["throttle"],
+      "min_span": 16
+    },
+    "wheel.bin.xz": {
+      "expected_active": ["wheel"],
+      "min_span": 16
+    },
+    "wheel_yaw_crosstalk.bin.xz": {
+      "expected_active": ["wheel", "yaw"],
+      "require_all": true,
+      "min_span": 16
+    },
+    "yaw.bin.xz": {
+      "expected_active": ["yaw"],
+      "min_span": 16
+    }
+  }
+}
