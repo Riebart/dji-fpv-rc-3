@@ -1,6 +1,81 @@
 # GFSK RC 3 Reverse-Engineering Log
 
-Chronological summary of the investigation into DJI Goggles 3 RC 3 frames from `/dev/slave_nrf52810_rx`, including commands run, pitfalls encountered, verification tricks, and architectural comparisons.
+## Finding the Bare Character Device via `/proc/<pid>/fd`
+
+Attaching `strace` to the GFSK forwarding process `dji_gfsk_agent` was a useful initial signal, but in practice it was too noisy to stay on: `sendto()`/syscall dumps, interleaved chatter, and `ptrace` overhead obscured which descriptor actually carried the receiver stream. Checking `/proc/<pid>/fd` directly gave a clean, instantaneous inventory of open handles and their backing device nodes without perturbing the stream.
+
+```
+tg:/proc/993/fd # ls -la
+total 0
+dr-x------ 2 root root  0 2026-12-08 15:12 .
+dr-xr-xr-x 9 root root  0 2026-12-08 15:12 ..
+lrwx------ 1 root root 64 2026-12-08 15:20 0 -> /dev/null
+lrwx------ 1 root root 64 2026-12-08 15:20 1 -> /dev/null
+lrwx------ 1 root root 64 2026-12-08 15:20 10 -> anon_inode:[eventpoll]
+lrwx------ 1 root root 64 2026-12-08 15:20 11 -> anon_inode:[eventfd]
+lrwx------ 1 root root 64 2026-12-08 15:20 12 -> anon_inode:[eventpoll]
+lrwx------ 1 root root 64 2026-12-08 15:20 13 -> socket:[11186]
+lrwx------ 1 root root 64 2026-12-08 15:20 14 -> socket:[11187]
+lrwx------ 1 root root 64 2026-12-08 15:20 15 -> socket:[11188]
+l-wx------ 1 root root 64 2026-12-08 15:20 16 -> /blackbox/flight0684/gls_gfsk/GFSK-0684-01.log
+lrwx------ 1 root root 64 2026-12-08 15:20 2 -> /dev/null
+lrwx------ 1 root root 64 2026-12-08 15:20 3 -> socket:[11723]
+lrwx------ 1 root root 64 2026-12-08 15:20 4 -> /dev/master_nrf52810_rx
+lrwx------ 1 root root 64 2026-12-08 15:20 5 -> /dev/slave_nrf52810_rx
+lrwx------ 1 root root 64 2026-12-08 15:20 6 -> anon_inode:[eventpoll]
+lrwx------ 1 root root 64 2026-12-08 15:20 7 -> anon_inode:[eventpoll]
+lrwx------ 1 root root 64 2026-12-08 15:20 8 -> anon_inode:[eventfd]
+lrwx------ 1 root root 64 2026-12-08 15:20 9 -> anon_inode:[eventfd]
+```
+
+From that symlink mapping, you can pivot straight from process-level tracing to reading `/dev/slave_nrf52810_rx` as a bare character device—capturing `0x1000`-byte slots and `0x96 0x14` frames directly instead of scraping syscall logs.
+
+## Determining the 4096-Byte (`0x1000`) Slot Cadence
+
+Raw `xxd` dumps of `/dev/slave_nrf52810_rx` made the slot geometry obvious once zero-filled runs were stripped out: each populated record appeared at a repeating `0x1000`-byte stride rather than back-to-back as a tight 20-byte stream.
+
+* **What `xxd` showed:** Filtering out all-zero lines left small active islands—most notably the `0x96 0x14` frame sitting at offset `0x20` inside each block—separated by long stretches of padding.
+
+
+* **Why the stride locked onto `4096` bytes:** Comparing the starting addresses of consecutive non-zero blocks across captures yielded a constant `0x1000` (`4096`-byte) delta, matching a page/slot-sized driver buffer rather than a variable-length packet stream.
+
+
+* **How it shaped the parsers:** Both `decoder.py` (`SLOT_SIZE = 0x1000`, `FRAME_OFFSET = 0x20`) and `gfsk_rc_decode.c` (`SLOT_SIZE 4096u`, `BUF_CAP (SLOT_SIZE * 4u)`) adopted that block size for capture slicing, while still scanning for `0x96 0x14` so shifted or partial reads would not silently desynchronize.
+
+```
+$ cat /dev/slave_nrf52810_rx | xxd | grep -v '0000 0000 0000 0000 0000 0000 0000 0000
+00155020: 9614 00e1 0002 0000 0004 205b 0008 4000 .......... [..@.
+00155030: 0c00 0c00 0000 0000 0000 0000 0000 0000 ................
+00156020: 9614 00e1 0002 0000 0004 205b 0008 4000 .......... [..@.
+00156030: 0c00 0c00 69a8 654c 1400 0973 796e 6320 ....i.eL...sync
+00156040: 7469 6d65 206c 6f63 616c 3a31 3731 3831 time local:17181
+00156050: 3939 3531 2020 7373 666e 3a30 0000 0000 9951 ssfn:0....
+00157020: 9614 00e1 0002 0000 0004 205b 0008 4000 .......... [..@.
+00157030: 0c00 0c00 69a4 655a 1400 0b73 796e 6320 ....i.eZ...sync
+00157040: 7469 6d65 206e 6f74 2072 6563 7620 692f time not recv i/
+00157050: 6f20 7379 6e63 3a30 0000 0000 0000 0000 o sync:0........
+00158020: 9614 00e1 0002 0000 0004 205b 0008 4000 .......... [..@.
+00158030: 0c00 0c00 0000 0000 0000 0000 0000 0000 ................
+00159020: 9614 00e1 0002 0000 0004 205b 0008 4000 .......... [..@.
+00159030: 0c00 0c00 0000 0000 0000 0000 0000 0000 ................
+0015a020: 9614 00e1 0002 0000 0004 205b 0008 4000 .......... [..@.
+00115020: 9614 00e9 0002 0000 0004 205b 0008 4000 .......... [..@.
+00115030: 0c00 0c08 0000 0000 0000 0000 0000 0000 ................
+00116020: 9614 00e9 0002 0000 0004 205b 0008 4000 .......... [..@.
+00116030: 0c00 0c08 0000 0000 0000 0000 0000 0000 ................
+00117020: 9614 00e9 0002 0000 0004 205b 0008 4000 .......... [..@.
+00117030: 0c00 0c08 0000 0000 0000 0000 0000 0000 ................
+00118020: 9614 00e9 0002 0000 0004 205b 0008 4000 .......... [..@.
+00118030: 0c00 0c08 69b1 65df 0200 0800 0123 7f02 ....i.e......#..
+00118040: 7700 7700 01a6 0903 0000 0000 004a 0028 w.w..........J.(
+00118050: 4800 2746 0028 4400 0042 0000 4000 003e H.'F.(D..B..@..>
+00118060: 0000 3c00 0000 0000 0000 0000 0000 0000 ..<.............
+00119020: 9614 00e9 0002 0000 0004 205b 0008 4000 .......... [..@.
+```
+
+### Caveat for Future Captures
+
+Treat `0x1000` as a **transport/capture cadence**, not a guarantee that every firmware build or driver state keeps `0x96 0x14` pinned to `+0x20`. Keep SOF/length resynchronization (`0x96 0x14`) and checksum checks enabled when validating new captures.
 
 ## 1. Framing & Checksum Baseline
 - Target stream: binary captures from `/dev/slave_nrf52810_rx` structured in `0x1000`-byte slots with `0x96 0x14` (20-byte) RC frames.
