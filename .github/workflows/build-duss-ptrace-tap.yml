@@ -25,11 +25,11 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Cache Android NDK
         id: cache-ndk
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.NDK_DIR }}
           key: ndk-${{ env.ANDROID_NDK_VERSION }}-linux-x86_64
@@ -66,7 +66,7 @@ jobs:
           "${TOOLCHAIN}/llvm-readelf" -h build/duss_ptrace_tap | grep -E 'Class|Data|Machine|Type'
 
       - name: Upload aarch64 binary artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: duss_ptrace_tap-android-aarch64
           path: build/duss_ptrace_tap
