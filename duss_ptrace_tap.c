@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <linux/ptrace.h>
 #include <math.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -30,6 +31,10 @@
 
 #ifndef PTRACE_O_TRACESYSGOOD
 #define PTRACE_O_TRACESYSGOOD 0x00000001
+#endif
+
+#ifndef PTRACE_EVENT_STOP
+#define PTRACE_EVENT_STOP 128
 #endif
 
 #define MAX_PAYLOAD_COPY 4096
@@ -88,7 +93,6 @@ static pid_t find_pid_by_name(const char *target_name) {
                 size_t n = fread(cmd, 1, sizeof(cmd) - 1, f);
                 fclose(f);
                 if (n > 0) {
-                    /* cmdline is NUL-delimited; check argv[0] basename/path */
                     const char *base = strrchr(cmd, '/');
                     base = base ? base + 1 : cmd;
                     if (strcmp(base, target_name) == 0 || strcmp(cmd, target_name) == 0) {
@@ -146,7 +150,6 @@ static bool find_unix_inode_for_name(const char *abstract_name, char *out_ino, s
         }
         path_buf[plen] = '\0';
 
-        /* /proc/net/unix represents abstract sockets with leading '@' */
         const char *expected = abstract_name;
         char prefixed[512];
         if (abstract_name[0] != '@') {
@@ -223,27 +226,30 @@ typedef struct {
 
 static tid_state_t *tid_table_get_or_add(tid_table_t *tbl, pid_t tid, bool *created) {
     if (created) *created = false;
+    tid_state_t *free_slot = NULL;
     for (size_t i = 0; i < tbl->count; i++) {
-        if (tbl->entries[i].tid == tid) return &tbl->entries[i];
+        if (tbl->entries[i].tid == tid && tbl->entries[i].attached) {
+            return &tbl->entries[i];
+        }
+        if (!tbl->entries[i].attached && !free_slot) {
+            free_slot = &tbl->entries[i];
+        }
     }
-    if (tbl->count >= MAX_TIDS) return NULL;
-    tid_state_t *s = &tbl->entries[tbl->count++];
+    tid_state_t *s = free_slot;
+    if (!s) {
+        if (tbl->count >= MAX_TIDS) return NULL;
+        s = &tbl->entries[tbl->count++];
+    }
     memset(s, 0, sizeof(*s));
     s->tid = tid;
     if (created) *created = true;
     return s;
 }
 
-static tid_state_t *tid_table_find(tid_table_t *tbl, pid_t tid) {
-    for (size_t i = 0; i < tbl->count; i++) {
-        if (tbl->entries[i].tid == tid) return &tbl->entries[i];
-    }
-    return NULL;
-}
-
 /* ---- 5. Jitter & benchmark stats ---- */
 typedef struct {
     uint64_t count;
+    uint64_t dt_samples;
     uint64_t syscall_events;
     uint64_t failed_syscalls;
     uint64_t start_ns;
@@ -278,13 +284,13 @@ static void stats_record_msg(stats_t *s, uint64_t t_ns) {
     s->count++;
     if (s->last_msg_ns != 0 && t_ns > s->last_msg_ns) {
         uint64_t dt = t_ns - s->last_msg_ns;
+        s->dt_samples++;
         if (dt < s->min_dt_ns) s->min_dt_ns = dt;
         if (dt > s->max_dt_ns) s->max_dt_ns = dt;
         s->sum_dt_ns += dt;
 
-        uint64_t n = s->count - 1;
         double delta = (double)dt - s->mean_dt_ns;
-        s->mean_dt_ns += delta / (double)n;
+        s->mean_dt_ns += delta / (double)s->dt_samples;
         double delta2 = (double)dt - s->mean_dt_ns;
         s->m2_dt_ns += delta * delta2;
 
@@ -292,7 +298,9 @@ static void stats_record_msg(stats_t *s, uint64_t t_ns) {
         s->dt_ring_idx = (s->dt_ring_idx + 1) % RING_CAP;
         if (s->dt_ring_len < RING_CAP) s->dt_ring_len++;
     }
-    s->last_msg_ns = t_ns;
+    if (t_ns > s->last_msg_ns) {
+        s->last_msg_ns = t_ns;
+    }
 }
 
 static int cmp_u64(const void *a, const void *b) {
@@ -302,27 +310,26 @@ static int cmp_u64(const void *a, const void *b) {
 }
 
 static void stats_print(const stats_t *s) {
+    static uint64_t sort_buf[RING_CAP];
+
     uint64_t elapsed_ns = now_ns() - s->start_ns;
     double elapsed_s = elapsed_ns > 0 ? (double)elapsed_ns / 1e9 : 1e-9;
     double hz = (double)s->count / elapsed_s;
 
     double avg_dt_ms = 0.0, min_dt_ms = 0.0, max_dt_ms = 0.0, std_dt_ms = 0.0, p99_dt_ms = 0.0;
-    if (s->count > 1 && s->min_dt_ns != UINT64_MAX) {
-        avg_dt_ms = (double)s->sum_dt_ns / (double)(s->count - 1) / 1e6;
+    if (s->dt_samples > 0 && s->min_dt_ns != UINT64_MAX) {
+        avg_dt_ms = (double)s->sum_dt_ns / (double)s->dt_samples / 1e6;
         min_dt_ms = (double)s->min_dt_ns / 1e6;
         max_dt_ms = (double)s->max_dt_ns / 1e6;
-        double var = s->m2_dt_ns / (double)(s->count - 1);
-        std_dt_ms = sqrt(var > 0 ? var : 0.0) / 1e6;
-
+        if (s->dt_samples > 1) {
+            double var = s->m2_dt_ns / (double)(s->dt_samples - 1);
+            std_dt_ms = sqrt(var > 0.0 ? var : 0.0) / 1e6;
+        }
         if (s->dt_ring_len > 0) {
-            uint64_t *tmp = malloc(s->dt_ring_len * sizeof(uint64_t));
-            if (tmp) {
-                memcpy(tmp, s->dt_ring, s->dt_ring_len * sizeof(uint64_t));
-                qsort(tmp, s->dt_ring_len, sizeof(uint64_t), cmp_u64);
-                size_t idx = (size_t)floor(0.99 * (double)(s->dt_ring_len - 1));
-                p99_dt_ms = (double)tmp[idx] / 1e6;
-                free(tmp);
-            }
+            memcpy(sort_buf, s->dt_ring, s->dt_ring_len * sizeof(uint64_t));
+            qsort(sort_buf, s->dt_ring_len, sizeof(uint64_t), cmp_u64);
+            size_t idx = (size_t)floor(0.99 * (double)(s->dt_ring_len - 1));
+            p99_dt_ms = (double)sort_buf[idx] / 1e6;
         }
     }
 
@@ -342,7 +349,8 @@ static void stats_print(const stats_t *s) {
 /* ---- 6. DUSS frame parser ---- */
 static void parse_duss_buffer(const uint8_t *buf, size_t len,
                               uint8_t filter_set, uint8_t filter_id,
-                              bool use_filter, stats_t *stats, uint64_t t_ns) {
+                              bool use_filter, bool quiet,
+                              stats_t *stats, uint64_t t_ns) {
     for (size_t i = 0; i + 5 < len; i++) {
         if (buf[i] != DUSS_SOF) continue;
 
@@ -356,11 +364,13 @@ static void parse_duss_buffer(const uint8_t *buf, size_t len,
         uint8_t cmd_id  = buf[i + 4];
         if (!use_filter || (cmd_set == filter_set && cmd_id == filter_id)) {
             stats_record_msg(stats, t_ns);
-            printf("t=%" PRIu64 "ns len=%u set=0x%02x id=0x%02x hex=",
-                   t_ns, frame_len, cmd_set, cmd_id);
-            size_t dump = frame_len < 24 ? frame_len : 24;
-            for (size_t k = 0; k < dump; k++) printf("%02x", buf[i + k]);
-            putchar('\n');
+            if (!quiet) {
+                printf("t=%" PRIu64 "ns len=%u set=0x%02x id=0x%02x hex=",
+                       t_ns, frame_len, cmd_set, cmd_id);
+                size_t dump = frame_len < 24 ? frame_len : 24;
+                for (size_t k = 0; k < dump; k++) printf("%02x", buf[i + k]);
+                putchar('\n');
+            }
         }
         i += frame_len - 1;
     }
@@ -392,7 +402,7 @@ static ssize_t read_tracee_mem(pid_t tid, uintptr_t remote_addr, void *dst, size
 
 static size_t read_tracee_iov_payload(pid_t tid, uintptr_t iov_ptr, size_t iov_cnt,
                                       uint8_t *dst, size_t dst_cap) {
-    if (iov_ptr == 0 || iov_cnt == 0) return 0;
+    if (iov_ptr == 0 || iov_cnt == 0 || dst_cap == 0) return 0;
     if (iov_cnt > MAX_IOV_COUNT) iov_cnt = MAX_IOV_COUNT;
 
     struct iovec remote_iovs[MAX_IOV_COUNT];
@@ -413,7 +423,7 @@ static size_t read_tracee_iov_payload(pid_t tid, uintptr_t iov_ptr, size_t iov_c
     return total;
 }
 
-/* ---- 8. Seize & track all threads under /proc/<pid>/task ---- */
+/* ---- 8. Seize & cleanly detach all threads ---- */
 static bool seize_tid(pid_t tid, tid_table_t *tbl) {
     bool created = false;
     tid_state_t *st = tid_table_get_or_add(tbl, tid, &created);
@@ -422,11 +432,9 @@ static bool seize_tid(pid_t tid, tid_table_t *tbl) {
 
     unsigned long opts = PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACECLONE;
     if (ptrace(PTRACE_SEIZE, tid, 0, opts) < 0) {
-        if (errno == EEXIST || errno == EPERM || errno == ESRCH) return false;
         return false;
     }
     st->attached = true;
-    /* Interrupt once so we can arm PTRACE_SYSCALL cleanly */
     ptrace(PTRACE_INTERRUPT, tid, 0, 0);
     return true;
 }
@@ -452,25 +460,54 @@ static void detach_all_threads(tid_table_t *tbl) {
     for (size_t i = 0; i < tbl->count; i++) {
         tid_state_t *st = &tbl->entries[i];
         if (!st->attached) continue;
-        ptrace(PTRACE_INTERRUPT, st->tid, 0, 0);
-    }
-    /* Drain any pending stops briefly before detaching */
-    for (int i = 0; i < 64; i++) {
+
+        /* Request a ptrace-stop if the thread is currently running */
+        if (ptrace(PTRACE_INTERRUPT, st->tid, 0, 0) < 0 && errno == ESRCH) {
+            st->attached = false;
+            continue;
+        }
+
+        /* Wait for this TID to enter a stop so PTRACE_DETACH succeeds */
         int status = 0;
-        pid_t w = waitpid(-1, &status, __WALL | WNOHANG);
-        if (w <= 0) break;
+        pid_t w = waitpid(st->tid, &status, __WALL);
+        if (w < 0) {
+            /* Already stopped or exited; attempt detach anyway */
+            ptrace(PTRACE_DETACH, st->tid, 0, 0);
+            st->attached = false;
+            continue;
+        }
+
+        if (WIFEXITED(status) || WIFSIGNALED(status)) {
+            st->attached = false;
+            continue;
+        }
+
+        int fwd_sig = 0;
         if (WIFSTOPPED(status)) {
             int sig = WSTOPSIG(status);
-            int fwd = (sig == SIGTRAP || (sig & 0x80)) ? 0 : sig;
-            ptrace(PTRACE_CONT, w, 0, fwd);
+            int event = (status >> 16) & 0xffff;
+            if (event == 0 && !(sig & 0x80) && sig != SIGTRAP) {
+                fwd_sig = sig;
+            }
         }
-    }
-    for (size_t i = 0; i < tbl->count; i++) {
-        tid_state_t *st = &tbl->entries[i];
-        if (!st->attached) continue;
-        ptrace(PTRACE_DETACH, st->tid, 0, 0);
+        ptrace(PTRACE_DETACH, st->tid, 0, fwd_sig);
         st->attached = false;
     }
+}
+
+/* Returns: 1 = ENTRY, 0 = EXIT, -1 = unsupported (use fallback) */
+static int query_syscall_direction(pid_t tid) {
+#ifdef PTRACE_GET_SYSCALL_INFO
+    struct ptrace_syscall_info info;
+    memset(&info, 0, sizeof(info));
+    if (ptrace(PTRACE_GET_SYSCALL_INFO, tid, sizeof(info), &info) >= 0) {
+        if (info.op == PTRACE_SYSCALL_INFO_ENTRY) return 1;
+        if (info.op == PTRACE_SYSCALL_INFO_EXIT) return 0;
+    }
+#else
+    (void)tid;
+#endif
+    return -1;
 }
 
 int main(int argc, char **argv) {
@@ -478,6 +515,7 @@ int main(int argc, char **argv) {
     const char *mailbox = "@/duss/mb/0xe03";
     int explicit_fd = -1;
     bool use_filter = false;
+    bool quiet = false;
     uint8_t filter_set = 0, filter_id = 0;
     double report_interval_s = 2.0;
 
@@ -485,6 +523,7 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "--name") == 0 && i + 1 < argc) proc_name = argv[++i];
         else if (strcmp(argv[i], "--mailbox") == 0 && i + 1 < argc) mailbox = argv[++i];
         else if (strcmp(argv[i], "--fd") == 0 && i + 1 < argc) explicit_fd = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--quiet") == 0) quiet = true;
         else if (strcmp(argv[i], "--cmd") == 0 && i + 1 < argc) {
             unsigned int s = 0, id = 0;
             if (sscanf(argv[++i], "%x:%x", &s, &id) == 2) {
@@ -496,7 +535,8 @@ int main(int argc, char **argv) {
             report_interval_s = atof(argv[++i]);
         } else {
             fprintf(stderr,
-                    "Usage: %s [--name <comm>] [--mailbox <@/duss/mb/...>] [--fd <n>] [--cmd <set:id>] [--report <sec>]\n",
+                    "Usage: %s [--name <comm>] [--mailbox <@/duss/mb/...>] [--fd <n>] "
+                    "[--cmd <set:id>] [--report <sec>] [--quiet]\n",
                     argv[0]);
             return 2;
         }
@@ -525,7 +565,9 @@ int main(int argc, char **argv) {
     fprintf(stderr, "target: pid=%d (%s) mailbox=%s inode=%s fd=%d\n",
             pid, proc_name, mailbox, inode[0] ? inode : "manual", target_fd);
 
-    struct sigaction sa = { .sa_handler = handle_sig };
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_sig;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
@@ -542,6 +584,7 @@ int main(int argc, char **argv) {
     stats_t stats;
     stats_init(&stats);
     uint64_t last_report_ns = now_ns();
+    int syscall_info_supported = -1; /* -1 = unknown, 0 = no, 1 = yes */
 
     while (!g_stop) {
         int status = 0;
@@ -551,7 +594,13 @@ int main(int argc, char **argv) {
             break;
         }
 
-        tid_state_t *st = tid_table_find(&tids, w);
+        bool created = false;
+        tid_state_t *st = tid_table_get_or_add(&tids, w, &created);
+        if (st && created) {
+            st->attached = true;
+            st->in_syscall = false;
+        }
+
         if (WIFEXITED(status) || WIFSIGNALED(status)) {
             if (st) st->attached = false;
             if (w == pid) break;
@@ -564,11 +613,27 @@ int main(int argc, char **argv) {
 
             if (sig & 0x80) {
                 /* Syscall-stop (entry or exit) */
+                size_t captured_len = 0;
+                uint64_t captured_ts = 0;
+
                 struct user_regs_struct regs;
                 struct iovec io = { .iov_base = &regs, .iov_len = sizeof(regs) };
                 if (ptrace(PTRACE_GETREGSET, w, (void *)NT_PRSTATUS, &io) == 0 && st) {
-                    if (!st->in_syscall) {
-                        /* Syscall ENTRY */
+                    bool is_entry;
+                    if (syscall_info_supported != 0) {
+                        int dir = query_syscall_direction(w);
+                        if (dir >= 0) {
+                            syscall_info_supported = 1;
+                            is_entry = (dir == 1);
+                        } else {
+                            syscall_info_supported = 0;
+                            is_entry = !st->in_syscall;
+                        }
+                    } else {
+                        is_entry = !st->in_syscall;
+                    }
+
+                    if (is_entry) {
                         uint64_t t_entry = now_ns();
                         uint64_t nr = regs.regs[8];
                         int fd = (int)regs.regs[0];
@@ -598,28 +663,28 @@ int main(int argc, char **argv) {
                         }
                         st->in_syscall = true;
                     } else {
-                        /* Syscall EXIT */
                         int64_t ret = (int64_t)regs.regs[0];
                         if (st->cap_kind != CAP_NONE) {
                             if (ret < 0) {
                                 stats.failed_syscalls++;
                             } else {
                                 stats.syscall_events++;
+                                size_t limit = (size_t)ret;
+                                if (limit > sizeof(payload_buf)) limit = sizeof(payload_buf);
+
                                 uint64_t t0 = now_ns();
-                                size_t n = 0;
                                 if (st->cap_kind == CAP_CONTIG) {
-                                    size_t want = st->len < (size_t)ret ? st->len : (size_t)ret;
+                                    size_t want = st->len < limit ? st->len : limit;
                                     ssize_t r = read_tracee_mem(w, st->buf_ptr, payload_buf, want);
-                                    if (r > 0) n = (size_t)r;
+                                    if (r > 0) captured_len = (size_t)r;
                                 } else if (st->cap_kind == CAP_IOV) {
-                                    n = read_tracee_iov_payload(w, st->iov_ptr, st->iov_cnt,
-                                                                payload_buf, sizeof(payload_buf));
+                                    captured_len = read_tracee_iov_payload(w, st->iov_ptr, st->iov_cnt,
+                                                                           payload_buf, limit);
                                 }
                                 uint64_t t1 = now_ns();
-                                if (n > 0) {
+                                if (captured_len > 0) {
                                     stats_record_copy(&stats, t1 - t0);
-                                    parse_duss_buffer(payload_buf, n, filter_set, filter_id,
-                                                      use_filter, &stats, st->t_entry_ns);
+                                    captured_ts = st->t_entry_ns;
                                 }
                             }
                         }
@@ -627,18 +692,19 @@ int main(int argc, char **argv) {
                         st->in_syscall = false;
                     }
                 }
+
+                /* Resume tracee BEFORE parsing/printing to minimize stop latency */
                 ptrace(PTRACE_SYSCALL, w, 0, 0);
-            } else if (event == PTRACE_EVENT_CLONE) {
-                unsigned long new_tid = 0;
-                if (ptrace(PTRACE_GETEVENTMSG, w, 0, &new_tid) == 0 && new_tid > 0) {
-                    bool created = false;
-                    tid_state_t *child = tid_table_get_or_add(&tids, (pid_t)new_tid, &created);
-                    if (child) {
-                        child->attached = true;
-                        child->in_syscall = false;
-                        ptrace(PTRACE_SYSCALL, (pid_t)new_tid, 0, 0);
-                    }
+
+                if (captured_len > 0) {
+                    parse_duss_buffer(payload_buf, captured_len, filter_set, filter_id,
+                                      use_filter, quiet, &stats, captured_ts);
                 }
+            } else if (event == PTRACE_EVENT_CLONE) {
+                /* Child's initial PTRACE_EVENT_STOP will be caught by waitpid */
+                ptrace(PTRACE_SYSCALL, w, 0, 0);
+            } else if (event == PTRACE_EVENT_STOP) {
+                /* PTRACE_INTERRUPT or group-stop: never forward sig */
                 ptrace(PTRACE_SYSCALL, w, 0, 0);
             } else {
                 int fwd_sig = (sig == SIGTRAP) ? 0 : sig;
