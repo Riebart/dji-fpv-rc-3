@@ -467,11 +467,23 @@ static void detach_all_threads(tid_table_t *tbl) {
             continue;
         }
 
-        /* Wait for this TID to enter a stop so PTRACE_DETACH succeeds */
+        /* Bounded poll for a ptrace-stop (up to ~100ms) so shutdown cannot hang */
         int status = 0;
-        pid_t w = waitpid(st->tid, &status, __WALL);
+        pid_t w = -1;
+        struct timespec req = { .tv_sec = 0, .tv_nsec = 5 * 1000 * 1000 }; /* 5ms */
+        for (int attempt = 0; attempt < 20; attempt++) {
+            w = waitpid(st->tid, &status, __WALL | WNOHANG);
+            if (w != 0) break;
+            nanosleep(&req, NULL);
+        }
         if (w < 0) {
             /* Already stopped or exited; attempt detach anyway */
+            ptrace(PTRACE_DETACH, st->tid, 0, 0);
+            st->attached = false;
+            continue;
+        }
+        if (w == 0) {
+            /* Timed out waiting for stop; best-effort detach */
             ptrace(PTRACE_DETACH, st->tid, 0, 0);
             st->attached = false;
             continue;
@@ -518,6 +530,7 @@ int main(int argc, char **argv) {
     bool quiet = false;
     uint8_t filter_set = 0, filter_id = 0;
     double report_interval_s = 2.0;
+    unsigned int duration_s = 10; /* Dead-man's timer (0 = run until signal) */
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--name") == 0 && i + 1 < argc) proc_name = argv[++i];
@@ -533,10 +546,12 @@ int main(int argc, char **argv) {
             }
         } else if (strcmp(argv[i], "--report") == 0 && i + 1 < argc) {
             report_interval_s = atof(argv[++i]);
+        } else if (strcmp(argv[i], "--duration") == 0 && i + 1 < argc) {
+            duration_s = (unsigned int)strtoul(argv[++i], NULL, 10);
         } else {
             fprintf(stderr,
                     "Usage: %s [--name <comm>] [--mailbox <@/duss/mb/...>] [--fd <n>] "
-                    "[--cmd <set:id>] [--report <sec>] [--quiet]\n",
+                    "[--cmd <set:id>] [--report <sec>] [--duration <sec>] [--quiet]\n",
                     argv[0]);
             return 2;
         }
@@ -571,6 +586,8 @@ int main(int argc, char **argv) {
     sigemptyset(&sa.sa_mask);
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
+    sigaction(SIGALRM, &sa, NULL);
 
     tid_table_t tids;
     memset(&tids, 0, sizeof(tids));
@@ -579,6 +596,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "error: failed to PTRACE_SEIZE any thread of PID %d\n", pid);
         return 1;
     }
+
+    if (duration_s > 0) alarm(duration_s);
 
     static uint8_t payload_buf[MAX_PAYLOAD_COPY];
     stats_t stats;
