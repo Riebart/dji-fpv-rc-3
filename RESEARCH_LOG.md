@@ -1,5 +1,12 @@
 # GFSK RC 3 Reverse-Engineering Log
 
+## Hardware & Char-Device Tap Findings (`dji_gfsk_agent`)
+- **Active consumer & open modes:** PID 998 holds both `/dev/master_nrf52810_rx` (fd `4`) and `/dev/slave_nrf52810_rx` (fd `5`) open with `flags: 0404002` (`O_RDWR | O_NONBLOCK | O_LARGEFILE`, `pos: 0`), paired with `eventpoll`/`eventfd` loops and sockets (`12633`, `13517`, `13520`, `13521`), plus write-only blackbox log `/blackbox/flight0685/gls_gfsk/GFSK-0685-01.log` (fd `16`, does not contain the required payload details).
+- **Asymmetric driver & bus bindings:**
+  - `/dev/master_nrf52810_rx` (`157:0`) → `dji,wl-nrf52810-master` on SPI master `f802b000.spi` (`spi1` / `spi1.0`).
+  - `/dev/slave_nrf52810_rx` (`156:0`) → `dji,wl-mic-rx-slave` on SPI slave `f8048000.spi_slave` (under `f8100000.apb`).
+- **Tapping constraints:** Concurrent direct `read()` calls remain unsafe/starvation-prone, and kernel taps (`bpftrace`/kprobes/tracepoints) are unavailable on this build. Because the transports are SPI master/slave rather than USB or HCI, there is no software bus sniffer like `usbmon`; out-of-band capture requires physical SPI pin probing (logic analyzer on `spi1.0` / `spi_slave`), brief bounded `strace` bursts on fds `4`/`5`, or inspecting PID 998's socket IPC (`12633`, `13517`, `13520`, `13521`) for downstream frames.
+
 ## Finding the Bare Character Device via `/proc/<pid>/fd`
 
 Attaching `strace` to the GFSK forwarding process `dji_gfsk_agent` was a useful initial signal, but in practice it was too noisy to stay on: `sendto()`/syscall dumps, interleaved chatter, and `ptrace` overhead obscured which descriptor actually carried the receiver stream. Checking `/proc/<pid>/fd` directly gave a clean, instantaneous inventory of open handles and their backing device nodes without perturbing the stream.
