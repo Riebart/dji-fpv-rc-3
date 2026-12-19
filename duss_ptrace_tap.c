@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ptrace.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/user.h>
@@ -24,7 +25,7 @@
 #include <unistd.h>
 
 #if !defined(__aarch64__)
-#error "This register layout targets aarch64 (adjust orig_x86_64/regs for other ABIs)."
+#error "This register layout targets aarch64."
 #endif
 
 #ifndef PTRACE_O_TRACESYSGOOD
@@ -32,6 +33,8 @@
 #endif
 
 #define MAX_PAYLOAD_COPY 4096
+#define MAX_IOV_COUNT    64
+#define MAX_TIDS         512
 #define RING_CAP         8192
 #define DUSS_SOF         0x55
 
@@ -84,8 +87,13 @@ static pid_t find_pid_by_name(const char *target_name) {
                 char cmd[512] = {0};
                 size_t n = fread(cmd, 1, sizeof(cmd) - 1, f);
                 fclose(f);
-                if (n > 0 && strstr(cmd, target_name) != NULL) {
-                    match = true;
+                if (n > 0) {
+                    /* cmdline is NUL-delimited; check argv[0] basename/path */
+                    const char *base = strrchr(cmd, '/');
+                    base = base ? base + 1 : cmd;
+                    if (strcmp(base, target_name) == 0 || strcmp(cmd, target_name) == 0) {
+                        match = true;
+                    }
                 }
             }
         }
@@ -105,30 +113,56 @@ static pid_t find_pid_by_name(const char *target_name) {
     return found;
 }
 
-/* ---- 2. Resolve mailbox socket inode from /proc/net/unix ---- */
+/* ---- 2. Exact /proc/net/unix abstract socket lookup ---- */
 static bool find_unix_inode_for_name(const char *abstract_name, char *out_ino, size_t out_sz) {
     FILE *f = fopen("/proc/net/unix", "r");
     if (!f) return false;
 
-    char line[512];
+    char line[1024];
     bool ok = false;
+
     while (fgets(line, sizeof(line), f)) {
-        if (strstr(line, abstract_name) != NULL) {
-            /* Format: Num RefCount Protocol Flags Type St Inode Path */
-            char *tok = strtok(line, " \t\r\n");
-            int col = 0;
-            while (tok) {
-                if (col == 6) {
-                    snprintf(out_ino, out_sz, "%s", tok);
-                    ok = true;
-                    break;
-                }
-                tok = strtok(NULL, " \t\r\n");
-                col++;
-            }
-            if (ok) break;
+        const char *p = line;
+        const char *cols[8] = {0};
+        size_t col_lens[8] = {0};
+        int col = 0;
+
+        while (*p && col < 7) {
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p == '\0' || *p == '\n' || *p == '\r') break;
+            const char *start = p;
+            while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
+            cols[col] = start;
+            col_lens[col] = (size_t)(p - start);
+            col++;
+        }
+        if (col < 7) continue;
+
+        while (*p == ' ' || *p == '\t') p++;
+        char path_buf[512] = {0};
+        size_t plen = 0;
+        while (*p && *p != '\n' && *p != '\r' && plen + 1 < sizeof(path_buf)) {
+            path_buf[plen++] = *p++;
+        }
+        path_buf[plen] = '\0';
+
+        /* /proc/net/unix represents abstract sockets with leading '@' */
+        const char *expected = abstract_name;
+        char prefixed[512];
+        if (abstract_name[0] != '@') {
+            snprintf(prefixed, sizeof(prefixed), "@%s", abstract_name);
+            expected = prefixed;
+        }
+
+        if (strcmp(path_buf, expected) == 0) {
+            size_t copy_len = col_lens[6] < out_sz - 1 ? col_lens[6] : out_sz - 1;
+            memcpy(out_ino, cols[6], copy_len);
+            out_ino[copy_len] = '\0';
+            ok = true;
+            break;
         }
     }
+
     fclose(f);
     return ok;
 }
@@ -147,7 +181,7 @@ static int find_fd_for_inode(pid_t pid, const char *inode) {
     int result = -1;
     while ((ent = readdir(d)) != NULL) {
         if (!isdigit((unsigned char)ent->d_name[0])) continue;
-        char linkpath[300], target[256];
+        char linkpath[320], target[256];
         snprintf(linkpath, sizeof(linkpath), "%s/%s", dirpath, ent->d_name);
         ssize_t n = readlink(linkpath, target, sizeof(target) - 1);
         if (n <= 0) continue;
@@ -161,9 +195,57 @@ static int find_fd_for_inode(pid_t pid, const char *inode) {
     return result;
 }
 
-/* ---- 4. Jitter & benchmark stats ---- */
+/* ---- 4. Per-TID state & attach table ---- */
+typedef enum {
+    CAP_NONE = 0,
+    CAP_CONTIG,
+    CAP_IOV
+} cap_kind_t;
+
+typedef struct {
+    pid_t      tid;
+    bool       attached;
+    bool       in_syscall;
+    uint64_t   nr;
+    int        fd;
+    cap_kind_t cap_kind;
+    uintptr_t  buf_ptr;
+    size_t     len;
+    uintptr_t  iov_ptr;
+    size_t     iov_cnt;
+    uint64_t   t_entry_ns;
+} tid_state_t;
+
+typedef struct {
+    tid_state_t entries[MAX_TIDS];
+    size_t      count;
+} tid_table_t;
+
+static tid_state_t *tid_table_get_or_add(tid_table_t *tbl, pid_t tid, bool *created) {
+    if (created) *created = false;
+    for (size_t i = 0; i < tbl->count; i++) {
+        if (tbl->entries[i].tid == tid) return &tbl->entries[i];
+    }
+    if (tbl->count >= MAX_TIDS) return NULL;
+    tid_state_t *s = &tbl->entries[tbl->count++];
+    memset(s, 0, sizeof(*s));
+    s->tid = tid;
+    if (created) *created = true;
+    return s;
+}
+
+static tid_state_t *tid_table_find(tid_table_t *tbl, pid_t tid) {
+    for (size_t i = 0; i < tbl->count; i++) {
+        if (tbl->entries[i].tid == tid) return &tbl->entries[i];
+    }
+    return NULL;
+}
+
+/* ---- 5. Jitter & benchmark stats ---- */
 typedef struct {
     uint64_t count;
+    uint64_t syscall_events;
+    uint64_t failed_syscalls;
     uint64_t start_ns;
     uint64_t last_msg_ns;
     uint64_t sum_dt_ns;
@@ -248,24 +330,23 @@ static void stats_print(const stats_t *s) {
     double max_copy_us = (double)s->max_copy_ns / 1e3;
 
     fprintf(stderr,
-            "\n[bench] msgs=%" PRIu64 " rate=%.2fHz elapsed=%.2fs | "
+            "\n[bench] msgs=%" PRIu64 " ok_calls=%" PRIu64 " err_calls=%" PRIu64
+            " rate=%.2fHz elapsed=%.2fs | "
             "dt(ms) min=%.3f avg=%.3f p99=%.3f max=%.3f jitter_sd=%.3f | "
             "vm_readv avg=%.2fus max=%.2fus\n",
-            s->count, hz, elapsed_s,
+            s->count, s->syscall_events, s->failed_syscalls, hz, elapsed_s,
             min_dt_ms, avg_dt_ms, p99_dt_ms, max_dt_ms, std_dt_ms,
             avg_copy_us, max_copy_us);
 }
 
-/* ---- 5. DUSS frame parser (SOF 0x55 + len + cmd_set/cmd_id filter) ---- */
+/* ---- 6. DUSS frame parser ---- */
 static void parse_duss_buffer(const uint8_t *buf, size_t len,
                               uint8_t filter_set, uint8_t filter_id,
                               bool use_filter, stats_t *stats, uint64_t t_ns) {
     for (size_t i = 0; i + 5 < len; i++) {
         if (buf[i] != DUSS_SOF) continue;
-        uint8_t ver_len = buf[i + 1];
-        /* DUSS v1 header typically has length in low 10 bits or byte 1/2;
-           conservative sanity check for embedded frames */
-        uint16_t frame_len = (uint16_t)(ver_len & 0x3f);
+
+        uint16_t frame_len = (uint16_t)(buf[i + 1] & 0x3f);
         if (frame_len < 6 || i + frame_len > len) {
             frame_len = buf[i + 2];
             if (frame_len < 6 || i + frame_len > len) continue;
@@ -275,10 +356,9 @@ static void parse_duss_buffer(const uint8_t *buf, size_t len,
         uint8_t cmd_id  = buf[i + 4];
         if (!use_filter || (cmd_set == filter_set && cmd_id == filter_id)) {
             stats_record_msg(stats, t_ns);
-            printf("t=%" PRIu64 "ns len=%u set=0x%02x id=0x%02x",
+            printf("t=%" PRIu64 "ns len=%u set=0x%02x id=0x%02x hex=",
                    t_ns, frame_len, cmd_set, cmd_id);
             size_t dump = frame_len < 24 ? frame_len : 24;
-            printf(" hex=");
             for (size_t k = 0; k < dump; k++) printf("%02x", buf[i + k]);
             putchar('\n');
         }
@@ -286,9 +366,9 @@ static void parse_duss_buffer(const uint8_t *buf, size_t len,
     }
 }
 
-/* ---- 6. Process memory copy helper ---- */
+/* ---- 7. Process memory copy helpers ---- */
 static ssize_t read_tracee_mem(pid_t tid, uintptr_t remote_addr, void *dst, size_t len) {
-    if (len == 0) return 0;
+    if (len == 0 || remote_addr == 0) return 0;
     if (len > MAX_PAYLOAD_COPY) len = MAX_PAYLOAD_COPY;
 
     struct iovec local = { .iov_base = dst, .iov_len = len };
@@ -296,7 +376,6 @@ static ssize_t read_tracee_mem(pid_t tid, uintptr_t remote_addr, void *dst, size
     ssize_t n = process_vm_readv(tid, &local, 1, &remote, 1, 0);
     if (n >= 0) return n;
 
-    /* Fallback to PTRACE_PEEKDATA if process_vm_readv is blocked */
     uint8_t *out = (uint8_t *)dst;
     size_t copied = 0;
     while (copied < len) {
@@ -309,6 +388,89 @@ static ssize_t read_tracee_mem(pid_t tid, uintptr_t remote_addr, void *dst, size
         copied += chunk;
     }
     return (ssize_t)copied;
+}
+
+static size_t read_tracee_iov_payload(pid_t tid, uintptr_t iov_ptr, size_t iov_cnt,
+                                      uint8_t *dst, size_t dst_cap) {
+    if (iov_ptr == 0 || iov_cnt == 0) return 0;
+    if (iov_cnt > MAX_IOV_COUNT) iov_cnt = MAX_IOV_COUNT;
+
+    struct iovec remote_iovs[MAX_IOV_COUNT];
+    size_t iov_bytes = iov_cnt * sizeof(struct iovec);
+    ssize_t got = read_tracee_mem(tid, iov_ptr, remote_iovs, iov_bytes);
+    if (got <= 0) return 0;
+    size_t actual_cnt = (size_t)got / sizeof(struct iovec);
+
+    size_t total = 0;
+    for (size_t i = 0; i < actual_cnt && total < dst_cap; i++) {
+        size_t chunk = remote_iovs[i].iov_len;
+        if (chunk == 0) continue;
+        if (total + chunk > dst_cap) chunk = dst_cap - total;
+        ssize_t n = read_tracee_mem(tid, (uintptr_t)remote_iovs[i].iov_base, dst + total, chunk);
+        if (n <= 0) break;
+        total += (size_t)n;
+    }
+    return total;
+}
+
+/* ---- 8. Seize & track all threads under /proc/<pid>/task ---- */
+static bool seize_tid(pid_t tid, tid_table_t *tbl) {
+    bool created = false;
+    tid_state_t *st = tid_table_get_or_add(tbl, tid, &created);
+    if (!st) return false;
+    if (st->attached) return true;
+
+    unsigned long opts = PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACECLONE;
+    if (ptrace(PTRACE_SEIZE, tid, 0, opts) < 0) {
+        if (errno == EEXIST || errno == EPERM || errno == ESRCH) return false;
+        return false;
+    }
+    st->attached = true;
+    /* Interrupt once so we can arm PTRACE_SYSCALL cleanly */
+    ptrace(PTRACE_INTERRUPT, tid, 0, 0);
+    return true;
+}
+
+static void seed_all_threads(pid_t pid, tid_table_t *tbl) {
+    char path[128];
+    snprintf(path, sizeof(path), "/proc/%d/task", pid);
+    DIR *d = opendir(path);
+    if (!d) {
+        seize_tid(pid, tbl);
+        return;
+    }
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (!isdigit((unsigned char)ent->d_name[0])) continue;
+        pid_t tid = (pid_t)strtol(ent->d_name, NULL, 10);
+        if (tid > 0) seize_tid(tid, tbl);
+    }
+    closedir(d);
+}
+
+static void detach_all_threads(tid_table_t *tbl) {
+    for (size_t i = 0; i < tbl->count; i++) {
+        tid_state_t *st = &tbl->entries[i];
+        if (!st->attached) continue;
+        ptrace(PTRACE_INTERRUPT, st->tid, 0, 0);
+    }
+    /* Drain any pending stops briefly before detaching */
+    for (int i = 0; i < 64; i++) {
+        int status = 0;
+        pid_t w = waitpid(-1, &status, __WALL | WNOHANG);
+        if (w <= 0) break;
+        if (WIFSTOPPED(status)) {
+            int sig = WSTOPSIG(status);
+            int fwd = (sig == SIGTRAP || (sig & 0x80)) ? 0 : sig;
+            ptrace(PTRACE_CONT, w, 0, fwd);
+        }
+    }
+    for (size_t i = 0; i < tbl->count; i++) {
+        tid_state_t *st = &tbl->entries[i];
+        if (!st->attached) continue;
+        ptrace(PTRACE_DETACH, st->tid, 0, 0);
+        st->attached = false;
+    }
 }
 
 int main(int argc, char **argv) {
@@ -368,16 +530,15 @@ int main(int argc, char **argv) {
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
 
-    if (ptrace(PTRACE_SEIZE, pid, 0, PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACECLONE) < 0) {
-        perror("PTRACE_SEIZE");
-        return 1;
-    }
-    if (ptrace(PTRACE_INTERRUPT, pid, 0, 0) < 0) {
-        perror("PTRACE_INTERRUPT");
-        ptrace(PTRACE_DETACH, pid, 0, 0);
+    tid_table_t tids;
+    memset(&tids, 0, sizeof(tids));
+    seed_all_threads(pid, &tids);
+    if (tids.count == 0) {
+        fprintf(stderr, "error: failed to PTRACE_SEIZE any thread of PID %d\n", pid);
         return 1;
     }
 
+    static uint8_t payload_buf[MAX_PAYLOAD_COPY];
     stats_t stats;
     stats_init(&stats);
     uint64_t last_report_ns = now_ns();
@@ -390,57 +551,109 @@ int main(int argc, char **argv) {
             break;
         }
 
+        tid_state_t *st = tid_table_find(&tids, w);
         if (WIFEXITED(status) || WIFSIGNALED(status)) {
+            if (st) st->attached = false;
             if (w == pid) break;
             continue;
         }
 
         if (WIFSTOPPED(status)) {
             int sig = WSTOPSIG(status);
+            int event = (status >> 16) & 0xffff;
+
             if (sig & 0x80) {
-                /* Syscall stop */
+                /* Syscall-stop (entry or exit) */
                 struct user_regs_struct regs;
                 struct iovec io = { .iov_base = &regs, .iov_len = sizeof(regs) };
-                if (ptrace(PTRACE_GETREGSET, w, (void *)NT_PRSTATUS, &io) == 0) {
-                    uint64_t nr = regs.regs[8]; /* aarch64 x8 = syscall number */
-                    int fd = (int)regs.regs[0];
-                    uintptr_t buf_ptr = (uintptr_t)regs.regs[1];
-                    size_t len = (size_t)regs.regs[2];
+                if (ptrace(PTRACE_GETREGSET, w, (void *)NT_PRSTATUS, &io) == 0 && st) {
+                    if (!st->in_syscall) {
+                        /* Syscall ENTRY */
+                        uint64_t t_entry = now_ns();
+                        uint64_t nr = regs.regs[8];
+                        int fd = (int)regs.regs[0];
+                        st->nr = nr;
+                        st->fd = fd;
+                        st->cap_kind = CAP_NONE;
+                        st->t_entry_ns = t_entry;
 
-                    if ((nr == __NR_sendto || nr == __NR_write) && fd == target_fd && len > 0) {
-                        uint8_t buf[MAX_PAYLOAD_COPY];
-                        uint64_t t0 = now_ns();
-                        ssize_t n = read_tracee_mem(w, buf_ptr, buf, len);
-                        uint64_t t1 = now_ns();
-                        if (n > 0) {
-                            stats_record_copy(&stats, t1 - t0);
-                            parse_duss_buffer(buf, (size_t)n, filter_set, filter_id,
-                                              use_filter, &stats, t1);
+                        if (fd == target_fd) {
+                            if (nr == __NR_sendto || nr == __NR_write) {
+                                st->cap_kind = CAP_CONTIG;
+                                st->buf_ptr = (uintptr_t)regs.regs[1];
+                                st->len = (size_t)regs.regs[2];
+                            } else if (nr == __NR_writev) {
+                                st->cap_kind = CAP_IOV;
+                                st->iov_ptr = (uintptr_t)regs.regs[1];
+                                st->iov_cnt = (size_t)regs.regs[2];
+                            } else if (nr == __NR_sendmsg) {
+                                struct msghdr msg;
+                                ssize_t mg = read_tracee_mem(w, (uintptr_t)regs.regs[1], &msg, sizeof(msg));
+                                if (mg == (ssize_t)sizeof(msg)) {
+                                    st->cap_kind = CAP_IOV;
+                                    st->iov_ptr = (uintptr_t)msg.msg_iov;
+                                    st->iov_cnt = msg.msg_iovlen;
+                                }
+                            }
                         }
+                        st->in_syscall = true;
+                    } else {
+                        /* Syscall EXIT */
+                        int64_t ret = (int64_t)regs.regs[0];
+                        if (st->cap_kind != CAP_NONE) {
+                            if (ret < 0) {
+                                stats.failed_syscalls++;
+                            } else {
+                                stats.syscall_events++;
+                                uint64_t t0 = now_ns();
+                                size_t n = 0;
+                                if (st->cap_kind == CAP_CONTIG) {
+                                    size_t want = st->len < (size_t)ret ? st->len : (size_t)ret;
+                                    ssize_t r = read_tracee_mem(w, st->buf_ptr, payload_buf, want);
+                                    if (r > 0) n = (size_t)r;
+                                } else if (st->cap_kind == CAP_IOV) {
+                                    n = read_tracee_iov_payload(w, st->iov_ptr, st->iov_cnt,
+                                                                payload_buf, sizeof(payload_buf));
+                                }
+                                uint64_t t1 = now_ns();
+                                if (n > 0) {
+                                    stats_record_copy(&stats, t1 - t0);
+                                    parse_duss_buffer(payload_buf, n, filter_set, filter_id,
+                                                      use_filter, &stats, st->t_entry_ns);
+                                }
+                            }
+                        }
+                        st->cap_kind = CAP_NONE;
+                        st->in_syscall = false;
+                    }
+                }
+                ptrace(PTRACE_SYSCALL, w, 0, 0);
+            } else if (event == PTRACE_EVENT_CLONE) {
+                unsigned long new_tid = 0;
+                if (ptrace(PTRACE_GETEVENTMSG, w, 0, &new_tid) == 0 && new_tid > 0) {
+                    bool created = false;
+                    tid_state_t *child = tid_table_get_or_add(&tids, (pid_t)new_tid, &created);
+                    if (child) {
+                        child->attached = true;
+                        child->in_syscall = false;
+                        ptrace(PTRACE_SYSCALL, (pid_t)new_tid, 0, 0);
                     }
                 }
                 ptrace(PTRACE_SYSCALL, w, 0, 0);
             } else {
-                int event = (status >> 16) & 0xffff;
-                if (event == PTRACE_EVENT_CLONE) {
-                    unsigned long new_tid = 0;
-                    if (ptrace(PTRACE_GETEVENTMSG, w, 0, &new_tid) == 0 && new_tid > 0) {
-                        ptrace(PTRACE_SYSCALL, (pid_t)new_tid, 0, 0);
-                    }
-                }
                 int fwd_sig = (sig == SIGTRAP) ? 0 : sig;
-                ptrace(PTRACE_CONT, w, 0, fwd_sig);
+                ptrace(PTRACE_SYSCALL, w, 0, fwd_sig);
             }
         }
 
         uint64_t now = now_ns();
-        if ((double)(now - last_report_ns) / 1e9 >= report_interval_s) {
+        if (report_interval_s > 0.0 && (double)(now - last_report_ns) / 1e9 >= report_interval_s) {
             stats_print(&stats);
             last_report_ns = now;
         }
     }
 
     stats_print(&stats);
-    ptrace(PTRACE_DETACH, pid, 0, 0);
+    detach_all_threads(&tids);
     return 0;
 }
