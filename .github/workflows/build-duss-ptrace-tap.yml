@@ -1,13 +1,13 @@
-name: Build DUSS ptrace tap (aarch64 Android)
+name: Build & Test DUSS ptrace collector (aarch64 Android)
 
 on:
   push:
     paths:
-      - 'duss_ptrace_tap.c'
+      - 'duss_ptrace_collector/**'
       - '.github/workflows/build-duss-ptrace-tap.yml'
   pull_request:
     paths:
-      - 'duss_ptrace_tap.c'
+      - 'duss_ptrace_collector/**'
       - '.github/workflows/build-duss-ptrace-tap.yml'
   workflow_dispatch:
 
@@ -15,8 +15,30 @@ permissions:
   contents: read
 
 jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Build and run host unit tests
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          gcc -O2 -Wall -Wextra \
+            -Iduss_ptrace_collector \
+            duss_ptrace_collector/tests/test_duss_tap.c \
+            duss_ptrace_collector/duss_decode.c \
+            duss_ptrace_collector/stats.c \
+            duss_ptrace_collector/out_ring.c \
+            duss_ptrace_collector/proc_lookup.c \
+            -lm -pthread \
+            -o build/test_duss_tap
+          ./build/test_duss_tap
+
   build-android-aarch64:
     runs-on: ubuntu-latest
+    needs: unit-tests
     env:
       ANDROID_NDK_VERSION: r27c
       ANDROID_API_LEVEL: 29
@@ -58,7 +80,13 @@ jobs:
             -Wall \
             -Wextra \
             -pie \
-            duss_ptrace_tap.c \
+            -Iduss_ptrace_collector \
+            duss_ptrace_collector/main.c \
+            duss_ptrace_collector/proc_lookup.c \
+            duss_ptrace_collector/duss_decode.c \
+            duss_ptrace_collector/out_ring.c \
+            duss_ptrace_collector/stats.c \
+            duss_ptrace_collector/ptrace_core.c \
             -lm \
             -o build/duss_ptrace_tap
 
