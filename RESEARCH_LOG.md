@@ -135,5 +135,6 @@ Bit-toggle maps (`verify_wheel_yaw_packing.py`) resolved the seam:
 
 ## 7. External Comparison (`skermiebrotech_btcontroller`)
 - Reviewed `gfsk.c`, `gfsk.h`, `att.c`, `att.h`, `contract.json`, `tg_skermiebrotech_btcontroller_contract.h`, and `DJI-CONTROLLER.md`.
-- Confirmed architectural advantage of direct char-device decoding over `strace`-based `sendto` scraping (no ~199 Hz -> ~20 Hz slowdown, no text-escape parsing).
+- Confirmed architectural advantage of direct char-device decoding over `strace`-based `sendto` scraping (no ~199 Hz to ~20 Hz slowdown, no text-escape parsing).
 - Noted useful downstream leads (`dji_gfsk_agent` forwarding to DUSS `0x1c` / `0x0e03`, nominal `364..1684` bounds, candidate dial/arm multiplexing) while keeping unvalidated aircraft switch claims separate.
+- Flagged concurrent char-device reads as unsafe/starvation-prone while `dji_gfsk_agent` continuously consumes the node: competing `read()` calls can steal/split frames, contend on exclusive open/driver state, or starve `dji_gfsk_agent`; prefer passive/non-consuming taps (`bpftrace`/tracepoints, `strace` only for short diagnostics) or consuming from `dji_gfsk_agent`'s downstream output/IPC instead of a second direct reader.
