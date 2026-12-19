@@ -10,6 +10,7 @@
 #include <inttypes.h>
 #include <linux/ptrace.h>
 #include <math.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -41,7 +42,24 @@
 #define MAX_IOV_COUNT    64
 #define MAX_TIDS         512
 #define RING_CAP         8192
-#define DUSS_SOF         0x55
+#define OUT_RING_CAP     1024
+
+/* 37-byte DUSS RC uplink datagram (dji_gfsk_agent -> dji_sys mailbox 0x1c01) */
+#define DUSS_UPLINK_LEN  37
+#define DUSS_MAGIC_0     0x21
+#define DUSS_MAGIC_1     0x12
+#define DUSS_MAGIC_2     0xad
+#define DUSS_MAGIC_3     0xde
+#define DUSS_CLASS_RC    0x1c
+#define DUSS_SENDER_LO   0x03
+#define DUSS_SENDER_HI   0x0e
+
+/* 11-bit LSB-first stick & wheel bit offsets in the 37-byte DUSS packet */
+#define BIT_ROLL         200
+#define BIT_PITCH        211
+#define BIT_THROTTLE     222
+#define BIT_YAW          233
+#define BIT_WHEEL        244
 
 static volatile sig_atomic_t g_stop = 0;
 
@@ -56,7 +74,7 @@ static uint64_t now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
-/* ---- 1. Dynamic PID discovery (no guessing/defaults) ---- */
+/* ---- 1. Dynamic PID discovery ---- */
 static pid_t find_pid_by_name(const char *target_name) {
     DIR *d = opendir("/proc");
     if (!d) return -1;
@@ -198,7 +216,111 @@ static int find_fd_for_inode(pid_t pid, const char *inode) {
     return result;
 }
 
-/* ---- 4. Per-TID state & attach table ---- */
+/* ---- 4. Non-blocking JSONL output ring buffer & writer thread ---- */
+typedef struct {
+    uint64_t t_ns;
+    uint8_t  seq;
+    uint16_t roll;
+    uint16_t pitch;
+    uint16_t throttle;
+    uint16_t yaw;
+    uint16_t wheel;
+    uint8_t  sw1;
+    uint8_t  sw2;
+    uint8_t  seq_gap;
+} decoded_frame_t;
+
+typedef struct {
+    decoded_frame_t buf[OUT_RING_CAP];
+    size_t          head;
+    size_t          tail;
+    uint64_t        dropped;
+    bool            done;
+    pthread_mutex_t mtx;
+    pthread_cond_t  cv;
+    pthread_t       thread;
+    bool            started;
+} out_ring_t;
+
+static void *out_writer_main(void *arg) {
+    out_ring_t *r = (out_ring_t *)arg;
+    for (;;) {
+        decoded_frame_t f;
+        pthread_mutex_lock(&r->mtx);
+        while (r->head == r->tail && !r->done) {
+            pthread_cond_wait(&r->cv, &r->mtx);
+        }
+        if (r->head == r->tail && r->done) {
+            pthread_mutex_unlock(&r->mtx);
+            break;
+        }
+        f = r->buf[r->tail];
+        r->tail = (r->tail + 1) % OUT_RING_CAP;
+        pthread_mutex_unlock(&r->mtx);
+
+        printf("{\"t_ns\":%" PRIu64 ",\"seq\":%u,\"roll\":%u,\"pitch\":%u,"
+               "\"throttle\":%u,\"yaw\":%u,\"wheel\":%u,\"sw1\":%u,\"sw2\":%u,"
+               "\"gap\":%u}\n",
+               f.t_ns, f.seq, f.roll, f.pitch, f.throttle, f.yaw, f.wheel,
+               f.sw1, f.sw2, f.seq_gap);
+        fflush(stdout);
+    }
+    return NULL;
+}
+
+static bool out_ring_init(out_ring_t *r) {
+    memset(r, 0, sizeof(*r));
+    pthread_mutex_init(&r->mtx, NULL);
+    pthread_cond_init(&r->cv, NULL);
+    if (pthread_create(&r->thread, NULL, out_writer_main, r) != 0) {
+        return false;
+    }
+    r->started = true;
+    return true;
+}
+
+/* Never blocks the ptrace loop: drops newest frame if ring is full */
+static bool out_ring_try_push(out_ring_t *r, const decoded_frame_t *f) {
+    if (!r->started) return true;
+    if (pthread_mutex_trylock(&r->mtx) != 0) {
+        r->dropped++;
+        return false;
+    }
+    size_t next = (r->head + 1) % OUT_RING_CAP;
+    bool ok = false;
+    if (next == r->tail) {
+        r->dropped++;
+    } else {
+        r->buf[r->head] = *f;
+        r->head = next;
+        ok = true;
+        pthread_cond_signal(&r->cv);
+    }
+    pthread_mutex_unlock(&r->mtx);
+    return ok;
+}
+
+static uint64_t out_ring_dropped(out_ring_t *r) {
+    if (!r->started) return 0;
+    pthread_mutex_lock(&r->mtx);
+    uint64_t d = r->dropped;
+    pthread_mutex_unlock(&r->mtx);
+    return d;
+}
+
+static void out_ring_shutdown(out_ring_t *r) {
+    if (!r->started) return;
+    pthread_mutex_lock(&r->mtx);
+    r->done = true;
+    pthread_cond_signal(&r->cv);
+    pthread_mutex_unlock(&r->mtx);
+    pthread_join(r->thread, NULL);
+    pthread_cond_destroy(&r->cv);
+    pthread_mutex_destroy(&r->mtx);
+    r->started = false;
+}
+
+/* ---- 5. Per-TID state & attach table ---- */
 typedef enum {
     CAP_NONE = 0,
     CAP_CONTIG,
@@ -209,6 +331,7 @@ typedef struct {
     pid_t      tid;
     bool       attached;
     bool       in_syscall;
+    bool       saw_target_fd;
     uint64_t   nr;
     int        fd;
     cap_kind_t cap_kind;
@@ -246,12 +369,15 @@ static tid_state_t *tid_table_get_or_add(tid_table_t *tbl, pid_t tid, bool *crea
     return s;
 }
 
-/* ---- 5. Jitter & benchmark stats ---- */
+/* ---- 6. Jitter, lag, and overhead stats ---- */
 typedef struct {
     uint64_t count;
+    uint64_t interval_count;
+    uint64_t interval_start_ns;
     uint64_t dt_samples;
     uint64_t syscall_events;
     uint64_t failed_syscalls;
+    uint64_t non_rc_datagrams;
     uint64_t start_ns;
     uint64_t last_msg_ns;
     uint64_t sum_dt_ns;
@@ -263,15 +389,25 @@ typedef struct {
     size_t   dt_ring_len;
     size_t   dt_ring_idx;
 
+    bool     have_seq;
+    uint8_t  last_seq;
+    uint64_t seq_gaps;
+    uint64_t missed_frames;
+
     uint64_t copy_samples;
     uint64_t sum_copy_ns;
     uint64_t max_copy_ns;
+
+    uint64_t stop_samples;
+    uint64_t sum_stop_ns;
+    uint64_t max_stop_ns;
 } stats_t;
 
 static void stats_init(stats_t *s) {
     memset(s, 0, sizeof(*s));
     s->min_dt_ns = UINT64_MAX;
     s->start_ns = now_ns();
+    s->interval_start_ns = s->start_ns;
 }
 
 static void stats_record_copy(stats_t *s, uint64_t dt_ns) {
@@ -280,8 +416,27 @@ static void stats_record_copy(stats_t *s, uint64_t dt_ns) {
     if (dt_ns > s->max_copy_ns) s->max_copy_ns = dt_ns;
 }
 
-static void stats_record_msg(stats_t *s, uint64_t t_ns) {
+static void stats_record_stop(stats_t *s, uint64_t dt_ns) {
+    s->stop_samples++;
+    s->sum_stop_ns += dt_ns;
+    if (dt_ns > s->max_stop_ns) s->max_stop_ns = dt_ns;
+}
+
+static uint8_t stats_record_msg(stats_t *s, uint64_t t_ns, uint8_t seq) {
     s->count++;
+    s->interval_count++;
+
+    uint8_t gap = 0;
+    if (s->have_seq) {
+        gap = (uint8_t)(seq - s->last_seq - 1);
+        if (gap > 0) {
+            s->seq_gaps++;
+            s->missed_frames += gap;
+        }
+    }
+    s->have_seq = true;
+    s->last_seq = seq;
+
     if (s->last_msg_ns != 0 && t_ns > s->last_msg_ns) {
         uint64_t dt = t_ns - s->last_msg_ns;
         s->dt_samples++;
@@ -301,6 +456,7 @@ static void stats_record_msg(stats_t *s, uint64_t t_ns) {
     if (t_ns > s->last_msg_ns) {
         s->last_msg_ns = t_ns;
     }
+    return gap;
 }
 
 static int cmp_u64(const void *a, const void *b) {
@@ -309,12 +465,17 @@ static int cmp_u64(const void *a, const void *b) {
     return (va > vb) - (va < vb);
 }
 
-static void stats_print(const stats_t *s) {
+static void stats_print(stats_t *s, uint64_t dropped_out, double expected_hz, bool reset_interval) {
     static uint64_t sort_buf[RING_CAP];
 
-    uint64_t elapsed_ns = now_ns() - s->start_ns;
+    uint64_t now = now_ns();
+    uint64_t elapsed_ns = now - s->start_ns;
     double elapsed_s = elapsed_ns > 0 ? (double)elapsed_ns / 1e9 : 1e-9;
-    double hz = (double)s->count / elapsed_s;
+    double total_hz = (double)s->count / elapsed_s;
+
+    uint64_t iv_ns = now - s->interval_start_ns;
+    double iv_s = iv_ns > 0 ? (double)iv_ns / 1e9 : 1e-9;
+    double iv_hz = (double)s->interval_count / iv_s;
 
     double avg_dt_ms = 0.0, min_dt_ms = 0.0, max_dt_ms = 0.0, std_dt_ms = 0.0, p99_dt_ms = 0.0;
     if (s->dt_samples > 0 && s->min_dt_ns != UINT64_MAX) {
@@ -335,48 +496,80 @@ static void stats_print(const stats_t *s) {
 
     double avg_copy_us = s->copy_samples ? ((double)s->sum_copy_ns / (double)s->copy_samples) / 1e3 : 0.0;
     double max_copy_us = (double)s->max_copy_ns / 1e3;
+    double avg_stop_us = s->stop_samples ? ((double)s->sum_stop_ns / (double)s->stop_samples) / 1e3 : 0.0;
+    double max_stop_us = (double)s->max_stop_ns / 1e3;
+
+    bool behind = (s->seq_gaps > 0) ||
+                  (dropped_out > 0) ||
+                  (max_stop_us > 1000.0) ||
+                  (expected_hz > 0.0 && s->interval_count > 0 && iv_hz < expected_hz * 0.90);
 
     fprintf(stderr,
-            "\n[bench] msgs=%" PRIu64 " ok_calls=%" PRIu64 " err_calls=%" PRIu64
-            " rate=%.2fHz elapsed=%.2fs | "
-            "dt(ms) min=%.3f avg=%.3f p99=%.3f max=%.3f jitter_sd=%.3f | "
-            "vm_readv avg=%.2fus max=%.2fus\n",
-            s->count, s->syscall_events, s->failed_syscalls, hz, elapsed_s,
+            "[bench] status=%s msgs=%" PRIu64 " iv_rate=%.2fHz avg_rate=%.2fHz elapsed=%.2fs | "
+            "gaps=%" PRIu64 " missed=%" PRIu64 " drop_out=%" PRIu64 " other=%" PRIu64 " | "
+            "dt(ms) min=%.3f avg=%.3f p99=%.3f max=%.3f sd=%.3f | "
+            "stop(us) avg=%.1f max=%.1f copy(us) avg=%.1f max=%.1f\n",
+            behind ? "BEHIND" : "OK",
+            s->count, iv_hz, total_hz, elapsed_s,
+            s->seq_gaps, s->missed_frames, dropped_out, s->non_rc_datagrams,
             min_dt_ms, avg_dt_ms, p99_dt_ms, max_dt_ms, std_dt_ms,
-            avg_copy_us, max_copy_us);
-}
+            avg_stop_us, max_stop_us, avg_copy_us, max_copy_us);
 
-/* ---- 6. DUSS frame parser ---- */
-static void parse_duss_buffer(const uint8_t *buf, size_t len,
-                              uint8_t filter_set, uint8_t filter_id,
-                              bool use_filter, bool quiet,
-                              stats_t *stats, uint64_t t_ns) {
-    for (size_t i = 0; i + 5 < len; i++) {
-        if (buf[i] != DUSS_SOF) continue;
-
-        uint16_t frame_len = (uint16_t)(buf[i + 1] & 0x3f);
-        if (frame_len < 6 || i + frame_len > len) {
-            frame_len = buf[i + 2];
-            if (frame_len < 6 || i + frame_len > len) continue;
-        }
-
-        uint8_t cmd_set = buf[i + 3];
-        uint8_t cmd_id  = buf[i + 4];
-        if (!use_filter || (cmd_set == filter_set && cmd_id == filter_id)) {
-            stats_record_msg(stats, t_ns);
-            if (!quiet) {
-                printf("t=%" PRIu64 "ns len=%u set=0x%02x id=0x%02x hex=",
-                       t_ns, frame_len, cmd_set, cmd_id);
-                size_t dump = frame_len < 24 ? frame_len : 24;
-                for (size_t k = 0; k < dump; k++) printf("%02x", buf[i + k]);
-                putchar('\n');
-            }
-        }
-        i += frame_len - 1;
+    if (reset_interval) {
+        s->interval_count = 0;
+        s->interval_start_ns = now;
     }
 }
 
-/* ---- 7. Process memory copy helpers ---- */
+/* ---- 7. 37-byte DUSS RC uplink decoder ---- */
+static uint16_t extract_u11_lsb(const uint8_t *p, size_t len, int bitstart) {
+    uint16_t v = 0;
+    for (int i = 0; i < 11; i++) {
+        int bp = bitstart + i;
+        size_t byte_idx = (size_t)(bp / 8);
+        int bit_idx = bp % 8;
+        if (byte_idx < len) {
+            v |= (uint16_t)(((p[byte_idx] >> bit_idx) & 1u) << i);
+        }
+    }
+    return v;
+}
+
+static void parse_duss_rc_datagram(const uint8_t *buf, size_t len,
+                                   bool quiet, stats_t *stats,
+                                   out_ring_t *out_ring, uint64_t t_ns) {
+    if (len < DUSS_UPLINK_LEN) {
+        stats->non_rc_datagrams++;
+        return;
+    }
+    if (buf[0] != DUSS_MAGIC_0 || buf[1] != DUSS_MAGIC_1 ||
+        buf[2] != DUSS_MAGIC_2 || buf[3] != DUSS_MAGIC_3 ||
+        buf[6] != 0x00 || buf[7] != DUSS_CLASS_RC ||
+        buf[8] != DUSS_SENDER_LO || buf[9] != DUSS_SENDER_HI) {
+        stats->non_rc_datagrams++;
+        return;
+    }
+
+    uint8_t seq = buf[12];
+    uint8_t gap = stats_record_msg(stats, t_ns, seq);
+
+    if (!quiet) {
+        decoded_frame_t f;
+        f.t_ns     = t_ns;
+        f.seq      = seq;
+        f.roll     = extract_u11_lsb(buf, len, BIT_ROLL);
+        f.pitch    = extract_u11_lsb(buf, len, BIT_PITCH);
+        f.throttle = extract_u11_lsb(buf, len, BIT_THROTTLE);
+        f.yaw      = extract_u11_lsb(buf, len, BIT_YAW);
+        f.wheel    = extract_u11_lsb(buf, len, BIT_WHEEL);
+        f.sw2      = buf[34];
+        f.sw1      = (uint8_t)(buf[36] & 0x0c);
+        f.seq_gap  = gap;
+        out_ring_try_push(out_ring, &f);
+    }
+}
+
+/* ---- 8. Process memory copy helpers ---- */
 static ssize_t read_tracee_mem(pid_t tid, uintptr_t remote_addr, void *dst, size_t len) {
     if (len == 0 || remote_addr == 0) return 0;
     if (len > MAX_PAYLOAD_COPY) len = MAX_PAYLOAD_COPY;
@@ -423,7 +616,7 @@ static size_t read_tracee_iov_payload(pid_t tid, uintptr_t iov_ptr, size_t iov_c
     return total;
 }
 
-/* ---- 8. Seize & cleanly detach all threads ---- */
+/* ---- 9. Seize, prune non-sending threads, & guaranteed clean detach ---- */
 static bool seize_tid(pid_t tid, tid_table_t *tbl) {
     bool created = false;
     tid_state_t *st = tid_table_get_or_add(tbl, tid, &created);
@@ -456,58 +649,90 @@ static void seed_all_threads(pid_t pid, tid_table_t *tbl) {
     closedir(d);
 }
 
-static void detach_all_threads(tid_table_t *tbl) {
-    for (size_t i = 0; i < tbl->count; i++) {
-        tid_state_t *st = &tbl->entries[i];
-        if (!st->attached) continue;
+static bool detach_single_tid(tid_state_t *st) {
+    if (!st->attached) return true;
 
-        /* Request a ptrace-stop if the thread is currently running */
+    for (int round = 0; round < 3; round++) {
         if (ptrace(PTRACE_INTERRUPT, st->tid, 0, 0) < 0 && errno == ESRCH) {
             st->attached = false;
-            continue;
+            return true;
         }
 
-        /* Bounded poll for a ptrace-stop (up to ~100ms) so shutdown cannot hang */
         int status = 0;
-        pid_t w = -1;
-        struct timespec req = { .tv_sec = 0, .tv_nsec = 5 * 1000 * 1000 }; /* 5ms */
-        for (int attempt = 0; attempt < 20; attempt++) {
+        pid_t w = 0;
+        struct timespec req = { .tv_sec = 0, .tv_nsec = 2 * 1000 * 1000 }; /* 2ms */
+        for (int attempt = 0; attempt < 50; attempt++) {
             w = waitpid(st->tid, &status, __WALL | WNOHANG);
             if (w != 0) break;
             nanosleep(&req, NULL);
         }
+
         if (w < 0) {
-            /* Already stopped or exited; attempt detach anyway */
-            ptrace(PTRACE_DETACH, st->tid, 0, 0);
-            st->attached = false;
-            continue;
-        }
-        if (w == 0) {
-            /* Timed out waiting for stop; best-effort detach */
-            ptrace(PTRACE_DETACH, st->tid, 0, 0);
-            st->attached = false;
+            if (errno == ECHILD) {
+                st->attached = false;
+                return true;
+            }
             continue;
         }
 
-        if (WIFEXITED(status) || WIFSIGNALED(status)) {
-            st->attached = false;
-            continue;
-        }
-
-        int fwd_sig = 0;
-        if (WIFSTOPPED(status)) {
-            int sig = WSTOPSIG(status);
-            int event = (status >> 16) & 0xffff;
-            if (event == 0 && !(sig & 0x80) && sig != SIGTRAP) {
-                fwd_sig = sig;
+        if (w == st->tid) {
+            if (WIFEXITED(status) || WIFSIGNALED(status)) {
+                st->attached = false;
+                return true;
+            }
+            int fwd_sig = 0;
+            if (WIFSTOPPED(status)) {
+                int sig = WSTOPSIG(status);
+                int event = (status >> 16) & 0xffff;
+                if (event == 0 && !(sig & 0x80) && sig != SIGTRAP) {
+                    fwd_sig = sig;
+                }
+            }
+            if (ptrace(PTRACE_DETACH, st->tid, 0, fwd_sig) == 0 || errno == ESRCH) {
+                st->attached = false;
+                return true;
             }
         }
-        ptrace(PTRACE_DETACH, st->tid, 0, fwd_sig);
+    }
+
+    /* Final best-effort detach if thread was already stopped before our loop */
+    if (ptrace(PTRACE_DETACH, st->tid, 0, 0) == 0 || errno == ESRCH) {
         st->attached = false;
+        return true;
+    }
+    fprintf(stderr, "warn: failed to cleanly detach tid %d (errno=%d)\n", st->tid, errno);
+    return false;
+}
+
+static void prune_idle_threads(tid_table_t *tbl) {
+    size_t senders = 0;
+    for (size_t i = 0; i < tbl->count; i++) {
+        if (tbl->entries[i].attached && tbl->entries[i].saw_target_fd) {
+            senders++;
+        }
+    }
+    if (senders == 0) return;
+
+    size_t detached = 0;
+    for (size_t i = 0; i < tbl->count; i++) {
+        tid_state_t *st = &tbl->entries[i];
+        if (st->attached && !st->saw_target_fd) {
+            if (detach_single_tid(st)) detached++;
+        }
+    }
+    if (detached > 0) {
+        fprintf(stderr, "info: pruned %zu non-sending thread(s); tracing %zu sender thread(s)\n",
+                detached, senders);
     }
 }
 
-/* Returns: 1 = ENTRY, 0 = EXIT, -1 = unsupported (use fallback) */
+static void detach_all_threads(tid_table_t *tbl) {
+    for (size_t i = 0; i < tbl->count; i++) {
+        detach_single_tid(&tbl->entries[i]);
+    }
+}
+
+/* Returns: 1 = ENTRY, 0 = EXIT, -1 = unsupported */
 static int query_syscall_direction(pid_t tid) {
 #ifdef PTRACE_GET_SYSCALL_INFO
     struct ptrace_syscall_info info;
@@ -526,10 +751,10 @@ int main(int argc, char **argv) {
     const char *proc_name = "dji_gfsk_agent";
     const char *mailbox = "@/duss/mb/0xe03";
     int explicit_fd = -1;
-    bool use_filter = false;
     bool quiet = false;
-    uint8_t filter_set = 0, filter_id = 0;
     double report_interval_s = 2.0;
+    double expected_hz = 199.0;
+    double prune_after_s = 1.0;
     unsigned int duration_s = 10; /* Dead-man's timer (0 = run until signal) */
 
     for (int i = 1; i < argc; i++) {
@@ -537,21 +762,16 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--mailbox") == 0 && i + 1 < argc) mailbox = argv[++i];
         else if (strcmp(argv[i], "--fd") == 0 && i + 1 < argc) explicit_fd = atoi(argv[++i]);
         else if (strcmp(argv[i], "--quiet") == 0) quiet = true;
-        else if (strcmp(argv[i], "--cmd") == 0 && i + 1 < argc) {
-            unsigned int s = 0, id = 0;
-            if (sscanf(argv[++i], "%x:%x", &s, &id) == 2) {
-                filter_set = (uint8_t)s;
-                filter_id = (uint8_t)id;
-                use_filter = true;
-            }
-        } else if (strcmp(argv[i], "--report") == 0 && i + 1 < argc) {
-            report_interval_s = atof(argv[++i]);
-        } else if (strcmp(argv[i], "--duration") == 0 && i + 1 < argc) {
+        else if (strcmp(argv[i], "--report") == 0 && i + 1 < argc) report_interval_s = atof(argv[++i]);
+        else if (strcmp(argv[i], "--expected-hz") == 0 && i + 1 < argc) expected_hz = atof(argv[++i]);
+        else if (strcmp(argv[i], "--prune-after") == 0 && i + 1 < argc) prune_after_s = atof(argv[++i]);
+        else if (strcmp(argv[i], "--duration") == 0 && i + 1 < argc) {
             duration_s = (unsigned int)strtoul(argv[++i], NULL, 10);
         } else {
             fprintf(stderr,
                     "Usage: %s [--name <comm>] [--mailbox <@/duss/mb/...>] [--fd <n>] "
-                    "[--cmd <set:id>] [--report <sec>] [--duration <sec>] [--quiet]\n",
+                    "[--report <sec>] [--expected-hz <hz>] [--prune-after <sec>] "
+                    "[--duration <sec>] [--quiet]\n",
                     argv[0]);
             return 2;
         }
@@ -588,12 +808,21 @@ int main(int argc, char **argv) {
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGHUP, &sa, NULL);
     sigaction(SIGALRM, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);
+
+    out_ring_t out_ring;
+    memset(&out_ring, 0, sizeof(out_ring));
+    if (!quiet && !out_ring_init(&out_ring)) {
+        fprintf(stderr, "error: failed to start output writer thread\n");
+        return 1;
+    }
 
     tid_table_t tids;
     memset(&tids, 0, sizeof(tids));
     seed_all_threads(pid, &tids);
     if (tids.count == 0) {
         fprintf(stderr, "error: failed to PTRACE_SEIZE any thread of PID %d\n", pid);
+        out_ring_shutdown(&out_ring);
         return 1;
     }
 
@@ -602,8 +831,9 @@ int main(int argc, char **argv) {
     static uint8_t payload_buf[MAX_PAYLOAD_COPY];
     stats_t stats;
     stats_init(&stats);
-    uint64_t last_report_ns = now_ns();
-    int syscall_info_supported = -1; /* -1 = unknown, 0 = no, 1 = yes */
+    uint64_t last_report_ns = stats.start_ns;
+    bool pruned = (prune_after_s <= 0.0);
+    int syscall_info_supported = -1;
 
     while (!g_stop) {
         int status = 0;
@@ -612,6 +842,8 @@ int main(int argc, char **argv) {
             if (errno == EINTR) continue;
             break;
         }
+
+        uint64_t t_stop = now_ns();
 
         bool created = false;
         tid_state_t *st = tid_table_get_or_add(&tids, w, &created);
@@ -631,7 +863,6 @@ int main(int argc, char **argv) {
             int event = (status >> 16) & 0xffff;
 
             if (sig & 0x80) {
-                /* Syscall-stop (entry or exit) */
                 size_t captured_len = 0;
                 uint64_t captured_ts = 0;
 
@@ -653,20 +884,21 @@ int main(int argc, char **argv) {
                     }
 
                     if (is_entry) {
-                        uint64_t t_entry = now_ns();
                         uint64_t nr = regs.regs[8];
                         int fd = (int)regs.regs[0];
                         st->nr = nr;
                         st->fd = fd;
                         st->cap_kind = CAP_NONE;
-                        st->t_entry_ns = t_entry;
+                        st->t_entry_ns = t_stop;
 
                         if (fd == target_fd) {
                             if (nr == __NR_sendto || nr == __NR_write) {
+                                st->saw_target_fd = true;
                                 st->cap_kind = CAP_CONTIG;
                                 st->buf_ptr = (uintptr_t)regs.regs[1];
                                 st->len = (size_t)regs.regs[2];
                             } else if (nr == __NR_writev) {
+                                st->saw_target_fd = true;
                                 st->cap_kind = CAP_IOV;
                                 st->iov_ptr = (uintptr_t)regs.regs[1];
                                 st->iov_cnt = (size_t)regs.regs[2];
@@ -674,6 +906,7 @@ int main(int argc, char **argv) {
                                 struct msghdr msg;
                                 ssize_t mg = read_tracee_mem(w, (uintptr_t)regs.regs[1], &msg, sizeof(msg));
                                 if (mg == (ssize_t)sizeof(msg)) {
+                                    st->saw_target_fd = true;
                                     st->cap_kind = CAP_IOV;
                                     st->iov_ptr = (uintptr_t)msg.msg_iov;
                                     st->iov_cnt = msg.msg_iovlen;
@@ -710,20 +943,23 @@ int main(int argc, char **argv) {
                         st->cap_kind = CAP_NONE;
                         st->in_syscall = false;
                     }
+                } else if (st && syscall_info_supported == 0) {
+                    /* Keep fallback toggle synchronized if GETREGSET transiently fails */
+                    st->in_syscall = !st->in_syscall;
+                    st->cap_kind = CAP_NONE;
                 }
 
-                /* Resume tracee BEFORE parsing/printing to minimize stop latency */
+                /* Resume tracee BEFORE decoding/enqueuing to minimize stop latency */
                 ptrace(PTRACE_SYSCALL, w, 0, 0);
+                stats_record_stop(&stats, now_ns() - t_stop);
 
                 if (captured_len > 0) {
-                    parse_duss_buffer(payload_buf, captured_len, filter_set, filter_id,
-                                      use_filter, quiet, &stats, captured_ts);
+                    parse_duss_rc_datagram(payload_buf, captured_len, quiet, &stats,
+                                           &out_ring, captured_ts);
                 }
             } else if (event == PTRACE_EVENT_CLONE) {
-                /* Child's initial PTRACE_EVENT_STOP will be caught by waitpid */
                 ptrace(PTRACE_SYSCALL, w, 0, 0);
             } else if (event == PTRACE_EVENT_STOP) {
-                /* PTRACE_INTERRUPT or group-stop: never forward sig */
                 ptrace(PTRACE_SYSCALL, w, 0, 0);
             } else {
                 int fwd_sig = (sig == SIGTRAP) ? 0 : sig;
@@ -732,13 +968,18 @@ int main(int argc, char **argv) {
         }
 
         uint64_t now = now_ns();
+        if (!pruned && (double)(now - stats.start_ns) / 1e9 >= prune_after_s) {
+            prune_idle_threads(&tids);
+            pruned = true;
+        }
         if (report_interval_s > 0.0 && (double)(now - last_report_ns) / 1e9 >= report_interval_s) {
-            stats_print(&stats);
+            stats_print(&stats, out_ring_dropped(&out_ring), expected_hz, true);
             last_report_ns = now;
         }
     }
 
-    stats_print(&stats);
     detach_all_threads(&tids);
+    stats_print(&stats, out_ring_dropped(&out_ring), expected_hz, false);
+    out_ring_shutdown(&out_ring);
     return 0;
 }
