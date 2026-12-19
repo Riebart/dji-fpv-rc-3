@@ -1,6 +1,10 @@
 #define _GNU_SOURCE
 #include <ctype.h>
 #include <dirent.h>
+#include <elf.h>
+#ifndef NT_PRSTATUS
+#define NT_PRSTATUS 1
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
