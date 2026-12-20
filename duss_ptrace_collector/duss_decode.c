@@ -51,9 +51,13 @@ void parse_nrf_read_buffer(const uint8_t *buf, size_t len,
                            bool quiet, stats_t *stats,
                            out_ring_t *out_ring, uint64_t t_ns) {
     const uint8_t *frame = NULL;
-    if (len >= NRF_SLOT_OFFSET + NRF_FRAME_LEN &&
-        buf[NRF_SLOT_OFFSET] == NRF_FRAME_SOF &&
-        buf[NRF_SLOT_OFFSET + 1] == NRF_FRAME_LEN) {
+    if (len >= NRF_FRAME_LEN &&
+        buf[0] == NRF_FRAME_SOF &&
+        buf[1] == NRF_FRAME_LEN) {
+        frame = buf;
+    } else if (len >= NRF_SLOT_OFFSET + NRF_FRAME_LEN &&
+               buf[NRF_SLOT_OFFSET] == NRF_FRAME_SOF &&
+               buf[NRF_SLOT_OFFSET + 1] == NRF_FRAME_LEN) {
         frame = buf + NRF_SLOT_OFFSET;
     } else {
         for (size_t i = 0; i + NRF_FRAME_LEN <= len; i++) {
@@ -69,9 +73,9 @@ void parse_nrf_read_buffer(const uint8_t *buf, size_t len,
         return;
     }
 
-    /* Additive checksum: sum(frame[4..19]) & 0xFF == frame[3] */
+    /* Additive checksum: sum(frame[5..19]) & 0xFF == frame[3] (frame[4] is excluded) */
     uint8_t sum = 0;
-    for (int i = 4; i < NRF_FRAME_LEN; i++) {
+    for (int i = 5; i < NRF_FRAME_LEN; i++) {
         sum = (uint8_t)(sum + frame[i]);
     }
     if (sum != frame[3]) {

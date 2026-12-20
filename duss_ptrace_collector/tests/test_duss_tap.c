@@ -60,15 +60,16 @@ static void build_duss_frame(uint8_t out[DUSS_UPLINK_LEN], uint8_t seq,
     out[36] = sw1_raw;
 }
 
-static void build_nrf_slot(uint8_t out[NRF_COPY_LEN],
+static void build_nrf_slot(uint8_t out[NRF_COPY_LEN], size_t offset, uint8_t f4,
                            uint16_t roll, uint16_t pitch, uint16_t throttle,
                            uint16_t yaw, uint16_t wheel,
                            uint8_t sw18, uint8_t sw19, bool bad_chk) {
     memset(out, 0, NRF_COPY_LEN);
-    uint8_t *f = out + NRF_SLOT_OFFSET;
+    uint8_t *f = out + offset;
     f[0] = NRF_FRAME_SOF;
     f[1] = NRF_FRAME_LEN;
     f[2] = 0x00;
+    f[4] = f4;
 
     uint8_t *payload = f + 4;
     pack_u11_lsb(payload, 16, NRF_BIT_ROLL, roll);
@@ -80,7 +81,7 @@ static void build_nrf_slot(uint8_t out[NRF_COPY_LEN],
     f[19] = sw19;
 
     uint8_t sum = 0;
-    for (int i = 4; i < NRF_FRAME_LEN; i++) sum = (uint8_t)(sum + f[i]);
+    for (int i = 5; i < NRF_FRAME_LEN; i++) sum = (uint8_t)(sum + f[i]);
     f[3] = bad_chk ? (uint8_t)(sum ^ 0x55) : sum;
 }
 
@@ -168,20 +169,26 @@ static void test_nrf_read_decode(void) {
     pthread_cond_init(&ring.cv, NULL);
     ring.started = true;
 
+    /* Offset 0 with frame[4] = 0x01 (observed during active stick movement) */
     uint8_t slot[NRF_COPY_LEN];
-    build_nrf_slot(slot, 1024, 1684, 364, 512, 1400, 0x0c, 0x15, false);
+    build_nrf_slot(slot, 0, 0x01, 1024, 1684, 364, 512, 1400, 0x0c, 0x15, false);
     parse_nrf_read_buffer(slot, sizeof(slot), false, &st, &ring, 5000000ULL);
-    CHECK(st.count == 1 && ring.head == 1, "valid NRF 0x96 0x14 frame decoded");
+    CHECK(st.count == 1 && ring.head == 1, "valid NRF 0x96 0x14 frame at offset 0 with f[4]=1 decoded");
 
     decoded_frame_t f = ring.buf[0];
     CHECK(f.roll == 1024 && f.pitch == 1684 && f.throttle == 364 &&
           f.yaw == 512 && f.wheel == 1400, "NRF 11-bit channels decoded");
     CHECK(f.sw2 == 0x0c && f.sw1 == 0x15, "NRF raw switch bytes preserved");
 
-    /* Bad checksum must be rejected */
-    build_nrf_slot(slot, 1024, 1024, 364, 1024, 1024, 0, 0, true);
+    /* Offset +0x20 fallback still works */
+    build_nrf_slot(slot, NRF_SLOT_OFFSET, 0x00, 500, 600, 700, 800, 900, 0x04, 0x08, false);
     parse_nrf_read_buffer(slot, sizeof(slot), false, &st, &ring, 10000000ULL);
-    CHECK(st.count == 1 && st.non_rc_datagrams == 1, "bad NRF checksum rejected");
+    CHECK(st.count == 2 && ring.head == 2, "valid NRF frame at +0x20 decoded");
+
+    /* Bad checksum must be rejected */
+    build_nrf_slot(slot, 0, 0x01, 1024, 1024, 364, 1024, 1024, 0, 0, true);
+    parse_nrf_read_buffer(slot, sizeof(slot), false, &st, &ring, 15000000ULL);
+    CHECK(st.count == 2 && st.non_rc_datagrams == 1, "bad NRF checksum rejected");
 
     pthread_cond_destroy(&ring.cv);
     pthread_mutex_destroy(&ring.mtx);
