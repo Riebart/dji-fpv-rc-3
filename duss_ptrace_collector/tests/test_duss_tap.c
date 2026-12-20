@@ -20,7 +20,6 @@ static int g_fail = 0;
     } \
 } while (0)
 
-/* Helper: pack an 11-bit LSB-first value into buf starting at bitstart */
 static void pack_u11_lsb(uint8_t *buf, size_t len, int bitstart, uint16_t val) {
     for (int i = 0; i < 11; i++) {
         int bp = bitstart + i;
@@ -61,32 +60,52 @@ static void build_duss_frame(uint8_t out[DUSS_UPLINK_LEN], uint8_t seq,
     out[36] = sw1_raw;
 }
 
+static void build_nrf_slot(uint8_t out[NRF_COPY_LEN],
+                           uint16_t roll, uint16_t pitch, uint16_t throttle,
+                           uint16_t yaw, uint16_t wheel,
+                           uint8_t sw18, uint8_t sw19, bool bad_chk) {
+    memset(out, 0, NRF_COPY_LEN);
+    uint8_t *f = out + NRF_SLOT_OFFSET;
+    f[0] = NRF_FRAME_SOF;
+    f[1] = NRF_FRAME_LEN;
+    f[2] = 0x00;
+
+    uint8_t *payload = f + 4;
+    pack_u11_lsb(payload, 16, NRF_BIT_ROLL, roll);
+    pack_u11_lsb(payload, 16, NRF_BIT_PITCH, pitch);
+    pack_u11_lsb(payload, 16, NRF_BIT_THROTTLE, throttle);
+    pack_u11_lsb(payload, 16, NRF_BIT_YAW, yaw);
+    pack_u11_lsb(payload, 16, NRF_BIT_WHEEL, wheel);
+    f[18] = sw18;
+    f[19] = sw19;
+
+    uint8_t sum = 0;
+    for (int i = 4; i < NRF_FRAME_LEN; i++) sum = (uint8_t)(sum + f[i]);
+    f[3] = bad_chk ? (uint8_t)(sum ^ 0x55) : sum;
+}
+
 static void test_duss_rejects_invalid(void) {
     stats_t st;
     stats_init(&st);
     out_ring_t ring;
     memset(&ring, 0, sizeof(ring));
 
-    /* Too short */
     uint8_t short_buf[16] = { DUSS_MAGIC_0, DUSS_MAGIC_1, DUSS_MAGIC_2, DUSS_MAGIC_3 };
     parse_duss_rc_datagram(short_buf, sizeof(short_buf), true, &st, &ring, 1000);
     CHECK(st.count == 0 && st.non_rc_datagrams == 1, "short datagram rejected");
 
-    /* Wrong magic (e.g. 0x55 V1 frame) */
     uint8_t v1_buf[DUSS_UPLINK_LEN];
     memset(v1_buf, 0, sizeof(v1_buf));
     v1_buf[0] = 0x55;
     parse_duss_rc_datagram(v1_buf, sizeof(v1_buf), true, &st, &ring, 2000);
     CHECK(st.count == 0 && st.non_rc_datagrams == 2, "0x55 V1 frame rejected");
 
-    /* Wrong class */
     uint8_t bad_cls[DUSS_UPLINK_LEN];
     build_duss_frame(bad_cls, 1, 1024, 1024, 364, 1024, 1024, 0, 0);
     bad_cls[7] = 0x1d;
     parse_duss_rc_datagram(bad_cls, sizeof(bad_cls), true, &st, &ring, 3000);
     CHECK(st.count == 0 && st.non_rc_datagrams == 3, "wrong class rejected");
 
-    /* Wrong sender */
     uint8_t bad_snd[DUSS_UPLINK_LEN];
     build_duss_frame(bad_snd, 1, 1024, 1024, 364, 1024, 1024, 0, 0);
     bad_snd[8] = 0x04;
@@ -98,7 +117,6 @@ static void test_duss_decode_and_ring_capture(void) {
     stats_t st;
     stats_init(&st);
 
-    /* Use out_ring struct without starting writer thread so we can inspect queued frames directly */
     out_ring_t ring;
     memset(&ring, 0, sizeof(ring));
     pthread_mutex_init(&ring.mtx, NULL);
@@ -124,7 +142,6 @@ static void test_duss_decode_and_ring_capture(void) {
     CHECK(f.sw1 == 0x08, "sw1 masked to 0x0c");
     CHECK(f.seq_gap == 0, "first frame has zero seq_gap");
 
-    /* Cross-talk boundary check: max 11-bit (2047) on Yaw, 0 on Wheel, and vice versa */
     build_duss_frame(pkt, 43, 0, 2047, 0, 2047, 0, 0x40, 0x04);
     parse_duss_rc_datagram(pkt, sizeof(pkt), false, &st, &ring, 15000000ULL);
     f = ring.buf[1];
@@ -141,21 +158,48 @@ static void test_duss_decode_and_ring_capture(void) {
     pthread_mutex_destroy(&ring.mtx);
 }
 
+static void test_nrf_read_decode(void) {
+    stats_t st;
+    stats_init(&st);
+
+    out_ring_t ring;
+    memset(&ring, 0, sizeof(ring));
+    pthread_mutex_init(&ring.mtx, NULL);
+    pthread_cond_init(&ring.cv, NULL);
+    ring.started = true;
+
+    uint8_t slot[NRF_COPY_LEN];
+    build_nrf_slot(slot, 1024, 1684, 364, 512, 1400, 0x0c, 0x15, false);
+    parse_nrf_read_buffer(slot, sizeof(slot), false, &st, &ring, 5000000ULL);
+    CHECK(st.count == 1 && ring.head == 1, "valid NRF 0x96 0x14 frame decoded");
+
+    decoded_frame_t f = ring.buf[0];
+    CHECK(f.roll == 1024 && f.pitch == 1684 && f.throttle == 364 &&
+          f.yaw == 512 && f.wheel == 1400, "NRF 11-bit channels decoded");
+    CHECK(f.sw2 == 0x0c && f.sw1 == 0x15, "NRF raw switch bytes preserved");
+
+    /* Bad checksum must be rejected */
+    build_nrf_slot(slot, 1024, 1024, 364, 1024, 1024, 0, 0, true);
+    parse_nrf_read_buffer(slot, sizeof(slot), false, &st, &ring, 10000000ULL);
+    CHECK(st.count == 1 && st.non_rc_datagrams == 1, "bad NRF checksum rejected");
+
+    pthread_cond_destroy(&ring.cv);
+    pthread_mutex_destroy(&ring.mtx);
+}
+
 static void test_stats_seq_gaps_and_jitter(void) {
     stats_t st;
     stats_init(&st);
 
-    /* Normal 200 Hz cadence (5 ms = 5,000,000 ns) with uint8_t wraparound 254 -> 255 -> 0 -> 1 */
-    uint8_t g0 = stats_record_msg(&st, 10000000ULL, 254);
-    uint8_t g1 = stats_record_msg(&st, 15000000ULL, 255);
-    uint8_t g2 = stats_record_msg(&st, 20000000ULL, 0);
-    uint8_t g3 = stats_record_msg(&st, 25000000ULL, 1);
+    uint8_t g0 = stats_record_msg(&st, 10000000ULL, 254, true);
+    uint8_t g1 = stats_record_msg(&st, 15000000ULL, 255, true);
+    uint8_t g2 = stats_record_msg(&st, 20000000ULL, 0, true);
+    uint8_t g3 = stats_record_msg(&st, 25000000ULL, 1, true);
     CHECK(g0 == 0 && g1 == 0 && g2 == 0 && g3 == 0, "uint8_t seq wraparound has no false gap");
     CHECK(st.seq_gaps == 0 && st.missed_frames == 0, "no gaps recorded on clean wrap");
     CHECK(st.min_dt_ns == 5000000ULL && st.max_dt_ns == 5000000ULL, "constant 5ms dt min/max exact");
 
-    /* Introduce a 3-frame gap: seq jumps 1 -> 5 (missed 2, 3, 4) */
-    uint8_t g4 = stats_record_msg(&st, 45000000ULL, 5);
+    uint8_t g4 = stats_record_msg(&st, 45000000ULL, 5, true);
     CHECK(g4 == 3, "seq jump 1->5 reports gap=3");
     CHECK(st.seq_gaps == 1 && st.missed_frames == 3, "seq_gaps=1 and missed_frames=3");
     CHECK(st.max_dt_ns == 20000000ULL, "max_dt_ns updated to 20ms");
@@ -166,7 +210,7 @@ static void test_out_ring_overflow_nonblocking(void) {
     memset(&ring, 0, sizeof(ring));
     pthread_mutex_init(&ring.mtx, NULL);
     pthread_cond_init(&ring.cv, NULL);
-    ring.started = true; /* no consumer thread: force ring to fill */
+    ring.started = true;
 
     decoded_frame_t f;
     memset(&f, 0, sizeof(f));
@@ -185,11 +229,9 @@ static void test_out_ring_overflow_nonblocking(void) {
 }
 
 static void test_proc_lookup_self(void) {
-    /* Verify find_pid_by_name handles non-existent process gracefully */
     pid_t missing = find_pid_by_name("__definitely_not_a_real_process_99999__");
     CHECK(missing == -1, "find_pid_by_name returns -1 for missing process");
 
-    /* Verify find_unix_inode_for_name handles missing abstract socket gracefully */
     char ino[64] = {0};
     bool ok = find_unix_inode_for_name("@/__nonexistent_duss_mailbox_99999__", ino, sizeof(ino));
     CHECK(!ok, "find_unix_inode_for_name returns false for missing socket");
@@ -198,6 +240,7 @@ static void test_proc_lookup_self(void) {
 int main(void) {
     test_duss_rejects_invalid();
     test_duss_decode_and_ring_capture();
+    test_nrf_read_decode();
     test_stats_seq_gaps_and_jitter();
     test_out_ring_overflow_nonblocking();
     test_proc_lookup_self();

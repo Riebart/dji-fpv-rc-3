@@ -25,20 +25,22 @@ void stats_record_stop(stats_t *s, uint64_t dt_ns) {
     if (dt_ns > s->max_stop_ns) s->max_stop_ns = dt_ns;
 }
 
-uint8_t stats_record_msg(stats_t *s, uint64_t t_ns, uint8_t seq) {
+uint8_t stats_record_msg(stats_t *s, uint64_t t_ns, uint8_t seq, bool track_seq) {
     s->count++;
     s->interval_count++;
 
     uint8_t gap = 0;
-    if (s->have_seq) {
-        gap = (uint8_t)(seq - s->last_seq - 1);
-        if (gap > 0) {
-            s->seq_gaps++;
-            s->missed_frames += gap;
+    if (track_seq) {
+        if (s->have_seq) {
+            gap = (uint8_t)(seq - s->last_seq - 1);
+            if (gap > 0) {
+                s->seq_gaps++;
+                s->missed_frames += gap;
+            }
         }
+        s->have_seq = true;
+        s->last_seq = seq;
     }
-    s->have_seq = true;
-    s->last_seq = seq;
 
     if (s->last_msg_ns != 0 && t_ns > s->last_msg_ns) {
         uint64_t dt = t_ns - s->last_msg_ns;

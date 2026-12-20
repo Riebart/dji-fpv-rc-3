@@ -36,6 +36,8 @@ static void handle_sig(int sig) {
 int main(int argc, char **argv) {
     const char *proc_name = "dji_gfsk_agent";
     const char *mailbox = "@/duss/mb/0xe03";
+    const char *nrf_dev = "/dev/slave_nrf52810_rx";
+    tap_mode_t mode = MODE_DUSS_SEND;
     int explicit_fd = -1;
     bool quiet = false;
     double report_interval_s = 2.0;
@@ -46,6 +48,11 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--name") == 0 && i + 1 < argc) proc_name = argv[++i];
         else if (strcmp(argv[i], "--mailbox") == 0 && i + 1 < argc) mailbox = argv[++i];
+        else if (strcmp(argv[i], "--read-nrf") == 0) mode = MODE_NRF_READ;
+        else if (strcmp(argv[i], "--nrf-dev") == 0 && i + 1 < argc) {
+            mode = MODE_NRF_READ;
+            nrf_dev = argv[++i];
+        }
         else if (strcmp(argv[i], "--fd") == 0 && i + 1 < argc) explicit_fd = atoi(argv[++i]);
         else if (strcmp(argv[i], "--quiet") == 0) quiet = true;
         else if (strcmp(argv[i], "--report") == 0 && i + 1 < argc) report_interval_s = atof(argv[++i]);
@@ -55,8 +62,8 @@ int main(int argc, char **argv) {
             duration_s = (unsigned int)strtoul(argv[++i], NULL, 10);
         } else {
             fprintf(stderr,
-                    "Usage: %s [--name <comm>] [--mailbox <@/duss/mb/...>] [--fd <n>] "
-                    "[--report <sec>] [--expected-hz <hz>] [--prune-after <sec>] "
+                    "Usage: %s [--name <comm>] [--mailbox <@/duss/mb/...>] [--read-nrf] [--nrf-dev <path>] "
+                    "[--fd <n>] [--report <sec>] [--expected-hz <hz>] [--prune-after <sec>] "
                     "[--duration <sec>] [--quiet]\n",
                     argv[0]);
             return 2;
@@ -72,19 +79,32 @@ int main(int argc, char **argv) {
     int target_fd = explicit_fd;
     char inode[64] = {0};
     if (target_fd < 0) {
-        if (!find_unix_inode_for_name(mailbox, inode, sizeof(inode))) {
-            fprintf(stderr, "error: mailbox '%s' not found in /proc/net/unix\n", mailbox);
-            return 1;
-        }
-        target_fd = find_fd_for_inode(pid, inode);
-        if (target_fd < 0) {
-            fprintf(stderr, "error: inode %s not found in /proc/%d/fd\n", inode, pid);
-            return 1;
+        if (mode == MODE_NRF_READ) {
+            target_fd = find_fd_for_path(pid, nrf_dev);
+            if (target_fd < 0) {
+                fprintf(stderr, "error: device '%s' not found in /proc/%d/fd\n", nrf_dev, pid);
+                return 1;
+            }
+        } else {
+            if (!find_unix_inode_for_name(mailbox, inode, sizeof(inode))) {
+                fprintf(stderr, "error: mailbox '%s' not found in /proc/net/unix\n", mailbox);
+                return 1;
+            }
+            target_fd = find_fd_for_inode(pid, inode);
+            if (target_fd < 0) {
+                fprintf(stderr, "error: inode %s not found in /proc/%d/fd\n", inode, pid);
+                return 1;
+            }
         }
     }
 
-    fprintf(stderr, "target: pid=%d (%s) mailbox=%s inode=%s fd=%d\n",
-            pid, proc_name, mailbox, inode[0] ? inode : "manual", target_fd);
+    if (mode == MODE_NRF_READ) {
+        fprintf(stderr, "target: pid=%d (%s) mode=read-nrf dev=%s fd=%d\n",
+                pid, proc_name, nrf_dev, target_fd);
+    } else {
+        fprintf(stderr, "target: pid=%d (%s) mode=duss-send mailbox=%s inode=%s fd=%d\n",
+                pid, proc_name, mailbox, inode[0] ? inode : "manual", target_fd);
+    }
 
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -178,24 +198,33 @@ int main(int argc, char **argv) {
                         st->t_entry_ns = t_stop;
 
                         if (fd == target_fd) {
-                            if (nr == __NR_sendto || nr == __NR_write) {
-                                st->saw_target_fd = true;
-                                st->cap_kind = CAP_CONTIG;
-                                st->buf_ptr = (uintptr_t)regs.regs[1];
-                                st->len = (size_t)regs.regs[2];
-                            } else if (nr == __NR_writev) {
-                                st->saw_target_fd = true;
-                                st->cap_kind = CAP_IOV;
-                                st->iov_ptr = (uintptr_t)regs.regs[1];
-                                st->iov_cnt = (size_t)regs.regs[2];
-                            } else if (nr == __NR_sendmsg) {
-                                struct msghdr msg;
-                                ssize_t mg = read_tracee_mem(w, (uintptr_t)regs.regs[1], &msg, sizeof(msg));
-                                if (mg == (ssize_t)sizeof(msg)) {
+                            if (mode == MODE_NRF_READ) {
+                                if (nr == __NR_read) {
+                                    st->saw_target_fd = true;
+                                    st->cap_kind = CAP_CONTIG;
+                                    st->buf_ptr = (uintptr_t)regs.regs[1];
+                                    st->len = (size_t)regs.regs[2];
+                                }
+                            } else {
+                                if (nr == __NR_sendto || nr == __NR_write) {
+                                    st->saw_target_fd = true;
+                                    st->cap_kind = CAP_CONTIG;
+                                    st->buf_ptr = (uintptr_t)regs.regs[1];
+                                    st->len = (size_t)regs.regs[2];
+                                } else if (nr == __NR_writev) {
                                     st->saw_target_fd = true;
                                     st->cap_kind = CAP_IOV;
-                                    st->iov_ptr = (uintptr_t)msg.msg_iov;
-                                    st->iov_cnt = msg.msg_iovlen;
+                                    st->iov_ptr = (uintptr_t)regs.regs[1];
+                                    st->iov_cnt = (size_t)regs.regs[2];
+                                } else if (nr == __NR_sendmsg) {
+                                    struct msghdr msg;
+                                    ssize_t mg = read_tracee_mem(w, (uintptr_t)regs.regs[1], &msg, sizeof(msg));
+                                    if (mg == (ssize_t)sizeof(msg)) {
+                                        st->saw_target_fd = true;
+                                        st->cap_kind = CAP_IOV;
+                                        st->iov_ptr = (uintptr_t)msg.msg_iov;
+                                        st->iov_cnt = msg.msg_iovlen;
+                                    }
                                 }
                             }
                         }
@@ -205,9 +234,12 @@ int main(int argc, char **argv) {
                         if (st->cap_kind != CAP_NONE) {
                             if (ret < 0) {
                                 stats.failed_syscalls++;
-                            } else {
+                            } else if (ret > 0) {
                                 stats.syscall_events++;
                                 size_t limit = (size_t)ret;
+                                if (mode == MODE_NRF_READ && limit > NRF_COPY_LEN) {
+                                    limit = NRF_COPY_LEN;
+                                }
                                 if (limit > sizeof(payload_buf)) limit = sizeof(payload_buf);
 
                                 uint64_t t0 = now_ns();
@@ -222,7 +254,7 @@ int main(int argc, char **argv) {
                                 uint64_t t1 = now_ns();
                                 if (captured_len > 0) {
                                     stats_record_copy(&stats, t1 - t0);
-                                    captured_ts = st->t_entry_ns;
+                                    captured_ts = (mode == MODE_NRF_READ) ? t_stop : st->t_entry_ns;
                                 }
                             }
                         }
@@ -239,8 +271,13 @@ int main(int argc, char **argv) {
                 stats_record_stop(&stats, now_ns() - t_stop);
 
                 if (captured_len > 0) {
-                    parse_duss_rc_datagram(payload_buf, captured_len, quiet, &stats,
-                                           &out_ring, captured_ts);
+                    if (mode == MODE_NRF_READ) {
+                        parse_nrf_read_buffer(payload_buf, captured_len, quiet, &stats,
+                                              &out_ring, captured_ts);
+                    } else {
+                        parse_duss_rc_datagram(payload_buf, captured_len, quiet, &stats,
+                                               &out_ring, captured_ts);
+                    }
                 }
             } else if (event == PTRACE_EVENT_CLONE) {
                 ptrace(PTRACE_SYSCALL, w, 0, 0);
