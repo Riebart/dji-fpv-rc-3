@@ -40,7 +40,7 @@ extern "C" {
 #define RC3_NRF_OTHER0_B16   0x1c
 #define RC3_NRF_OTHER0_B17   0xee
 
-/* Valid stick range 364..1684 plus a +/-20 margin; the wheel range is not established */
+/* All five channels (including the wheel) ran 364..1684 in a 120 s capture; +/-20 margin */
 #define RC3_NRF_AXIS_MIN     344
 #define RC3_NRF_AXIS_MAX     1704
 
@@ -88,7 +88,7 @@ static inline rc3_rec_t rc3_nrf_classify(const uint8_t *frame, uint16_t ch[5]) {
         for (int i = 0; i < 5; i++) ch[i] = v[i];
     }
     if (rc3_nrf_is_other0(frame)) return RC3_REC_OTHER;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         if (v[i] < RC3_NRF_AXIS_MIN || v[i] > RC3_NRF_AXIS_MAX) return RC3_REC_UNKNOWN;
     }
     return RC3_REC_STICK;

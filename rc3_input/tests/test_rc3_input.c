@@ -215,6 +215,42 @@ static void test_one_hertz_stream(void) {
     CHECK(moved_bad == 0, "channel state never left centre while other0 arrived");
 }
 
+
+static void test_wheel_is_range_checked(void) {
+    uint8_t buf[64];
+    rc3_state_t st, sentinel;
+    memset(&st, 0, sizeof(st));
+    st.wheel = 777; st.roll = 1111;
+    sentinel = st;
+
+    const uint16_t bad[] = { 0, 300, 343, 1705, 2000, 2047 };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        build_frame(buf, 0x20, 0x02, 1024, 1024, 364, 1024, bad[i], 0x0c, 0x08, false);
+        CHECK(rc3_decode_nrf_record(buf, sizeof(buf), 1, &st) == RC3_REC_UNKNOWN, "out-of-range wheel is not a stick record");
+        CHECK(!rc3_decode_nrf_frame(buf, sizeof(buf), 1, &st), "out-of-range wheel is not reported as channels");
+    }
+    CHECK(memcmp(&st, &sentinel, sizeof(st)) == 0, "out-of-range wheel leaves the output untouched");
+
+    const uint16_t good[] = { 344, 364, 1024, 1684, 1704 };
+    for (size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
+        build_frame(buf, 0x20, 0x02, 1024, 1024, 364, 1024, good[i], 0x0c, 0x08, false);
+        CHECK(rc3_decode_nrf_record(buf, sizeof(buf), 2, &st) == RC3_REC_STICK && st.wheel == good[i], "in-range wheel decodes as a stick");
+    }
+
+    /* A held state survives an out-of-range wheel frame */
+    rc3_state_t latest, dec;
+    memset(&latest, 0, sizeof(latest));
+    memset(&dec, 0, sizeof(dec));
+    build_frame(buf, 0x20, 0x02, 900, 1100, 500, 1000, 1300, 0x0c, 0x08, false);
+    rc3_rec_t r1 = rc3_decode_nrf_record(buf, sizeof(buf), 10, &dec);
+    rc3_state_apply(&latest, r1, &dec);
+    build_frame(buf, 0x20, 0x02, 900, 1100, 500, 1000, 0, 0x0c, 0x08, false);
+    memset(&dec, 0, sizeof(dec));
+    rc3_rec_t r2 = rc3_decode_nrf_record(buf, sizeof(buf), 20, &dec);
+    rc3_state_apply(&latest, r2, &dec);
+    CHECK(latest.frame_count == 1 && latest.wheel == 1300 && latest.unknown_frames == 1, "wheel glitch frame is held out, last good wheel kept");
+}
+
 static void test_normalization_and_clamping(void) {
     CHECK(fabsf(rc3_norm_signed(1024) -  0.0f) < 1e-5f, "norm_signed center == 0");
     CHECK(fabsf(rc3_norm_signed(1684) -  1.0f) < 1e-5f, "norm_signed max == +1");
@@ -252,6 +288,7 @@ int main(void) {
     test_other0_never_becomes_channels();
     test_state_apply_hides_other_records();
     test_one_hertz_stream();
+    test_wheel_is_range_checked();
     test_normalization_and_clamping();
     test_lifecycle_host();
 
