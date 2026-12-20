@@ -67,16 +67,17 @@ rec_kind_t nrf_classify_frame(const uint8_t *frame, uint16_t ch[5]) {
         frame[16] == NRF_OTHER0_B16 && frame[17] == NRF_OTHER0_B17) {
         return REC_OTHER;
     }
-    /* Roll, pitch, throttle and yaw have a known range; the wheel range is not established */
-    for (int i = 0; i < 4; i++) {
+    /* All five channels were within 364..1684 in a 120 s capture with every control exercised */
+    for (int i = 0; i < 5; i++) {
         if (v[i] < NRF_STICK_MIN || v[i] > NRF_STICK_MAX) return REC_UNKNOWN;
     }
     return REC_STICK;
 }
 
-/* Signature of the stick frames seen so far (f[4] is 0 idle, 1 while sticks move) */
+/* Signature of the stick frames seen so far: f[4] is 0..5 (meaning unknown), the rest is constant */
 bool nrf_stick_signature_ok(const uint8_t *frame) {
-    return frame[4] <= 1 && frame[7] == 0x00 && frame[16] == 0x0c && frame[17] == 0x00;
+    return frame[4] <= NRF_STICK_B4_MAX && frame[5] == 0x02 && frame[6] == 0x00 &&
+           frame[7] == 0x00 && frame[15] == 0x00 && frame[16] == 0x0c && frame[17] == 0x00;
 }
 
 void parse_nrf_read_buffer(const uint8_t *buf, size_t len,

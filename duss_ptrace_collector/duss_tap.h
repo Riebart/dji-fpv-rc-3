@@ -58,9 +58,11 @@
 #define NRF_OTHER0_B16   0x1c
 #define NRF_OTHER0_B17   0xee
 
-/* Stick/roll/pitch/throttle/yaw valid range (364..1684) with a +/-20 margin */
+/* All five channels (roll, pitch, throttle, yaw, wheel) observed 364..1684 in a 120 s capture; +/-20 margin */
 #define NRF_STICK_MIN    344
 #define NRF_STICK_MAX    1704
+/* f[4] is not part of the checksum; it took values 0..5 on stick frames (meaning unknown) */
+#define NRF_STICK_B4_MAX 5
 
 typedef enum {
     MODE_DUSS_SEND = 0,
@@ -189,7 +191,7 @@ typedef struct {
 
     uint64_t other_records;   /* known non-stick records (other0) */
     uint64_t unknown_records; /* checksum-valid frames that are neither stick nor other0 */
-    uint64_t stick_variants;  /* stick frames whose f[4]/f[7]/f[16]/f[17] differ from the idle signature */
+    uint64_t stick_variants;  /* stick frames whose signature bytes differ from the known stick signature */
 
     struct anomaly *anom; /* optional spurious-frame watcher (NULL = off) */
 } stats_t;

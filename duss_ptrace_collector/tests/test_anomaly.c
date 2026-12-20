@@ -83,7 +83,7 @@ static char *log_text(rig_t *g) {
 static void test_transient_spike(void) {
     rig_t g; rig_init(&g);
     feed_clean(&g, 300);
-    feed(&g, 0, 0x0c, 364, 1684, 300, false);
+    feed(&g, 0, 0x0c, 364, 1684, 364, false);
     feed_clean(&g, 5);
     CHECK(g.a.events == 1 && g.a.ev_transient == 1, "one transient spike detected and classified");
     CHECK(g.a.ev_step == 0 && g.a.ev_other == 0, "not classified as step/other");
@@ -97,14 +97,14 @@ static void test_transient_spike(void) {
 static void test_persistent_step(void) {
     rig_t g; rig_init(&g);
     feed_clean(&g, 300);
-    for (int i = 0; i < 6; i++) feed(&g, 0, 0x0c, 364, 1684, 300, false);
+    for (int i = 0; i < 6; i++) feed(&g, 0, 0x0c, 364, 1684, 364, false);
     CHECK(g.a.events == 1 && g.a.ev_step == 1, "persistent change classified as STEP");
 }
 
 static void test_other_and_flush(void) {
     rig_t g; rig_init(&g);
     feed_clean(&g, 300);
-    feed(&g, 0, 0x0c, 364, 1684, 300, false);
+    feed(&g, 0, 0x0c, 364, 1684, 364, false);
     feed(&g, 0, 0x0c, 1500, 500, 1500, false);
     feed(&g, 0, 0x0c, 600, 1300, 900, false);
     feed(&g, 0, 0x0c, 1700, 400, 400, false);
@@ -112,7 +112,7 @@ static void test_other_and_flush(void) {
 
     rig_t h; rig_init(&h);
     feed_clean(&h, 300);
-    feed(&h, 0, 0x0c, 364, 1684, 300, false);
+    feed(&h, 0, 0x0c, 364, 1684, 364, false);
     CHECK(h.a.pending, "event pending after one frame");
     anomaly_flush(&h.a);
     CHECK(h.a.ev_unresolved == 1 && !h.a.pending, "flush resolves pending event as UNRESOLVED");
@@ -154,7 +154,7 @@ static void test_slow_ramp_not_flagged(void) {
 static void test_invariant_byte(void) {
     rig_t g; rig_init(&g);
     feed_clean(&g, 300);
-    feed(&g, 0, 0x5a, 364, 1684, 300, false);
+    feed(&g, 0, 0x5a, 364, 1684, 364, false);
     feed_clean(&g, 5);
     CHECK(g.a.events == 1, "spike with changed constant byte detected");
     CHECK(g.a.ev_flag[ANOM_R_INVARIANT] == 1, "invariant rule flags the event");
@@ -166,8 +166,8 @@ static void test_invariant_byte(void) {
 static void test_prior_reject_and_context(void) {
     rig_t g; rig_init(&g);
     feed_clean(&g, 300);
-    feed(&g, 0, 0x0c, 364, 1684, 300, true);
-    feed(&g, 0, 0x0c, 364, 1684, 300, false);
+    feed(&g, 0, 0x0c, 364, 1684, 364, true);
+    feed(&g, 0, 0x0c, 364, 1684, 364, false);
     feed_clean(&g, 5);
     CHECK(g.a.rej_bad_chk == 1 && g.a.rej_total == 1, "bad checksum read recorded");
     CHECK(g.a.events == 1 && g.a.ev_flag[ANOM_R_PRIOR_REJECT] == 1, "event flagged as preceded by a rejected read");
@@ -186,14 +186,14 @@ static void test_prior_reject_and_context(void) {
 static void test_offset_and_readlen_flags(void) {
     rig_t g; rig_init(&g);
     feed_clean(&g, 300);
-    feed(&g, NRF_SLOT_OFFSET, 0x0c, 364, 1684, 300, false);
+    feed(&g, NRF_SLOT_OFFSET, 0x0c, 364, 1684, 364, false);
     feed_clean(&g, 5);
     CHECK(g.a.events == 1 && g.a.ev_flag[ANOM_R_OFFSET] == 1, "frame at unusual offset flagged");
 
     rig_t h; rig_init(&h);
     feed_clean(&h, 300);
     uint8_t buf[NRF_COPY_LEN];
-    build_nrf(buf, 0, 0, 0x0c, 364, 1684, 364, 1024, 300, false);
+    build_nrf(buf, 0, 0, 0x0c, 364, 1684, 364, 1024, 364, false);
     h.t += 5000000ULL;
     anomaly_note_read(&h.a, 512);
     parse_nrf_read_buffer(buf, sizeof(buf), true, &h.st, &h.ring, h.t);
@@ -205,7 +205,7 @@ static void test_multi_sof_and_dt(void) {
     rig_t g; rig_init(&g);
     feed_clean(&g, 300);
     uint8_t buf[NRF_COPY_LEN];
-    build_nrf(buf, 0, 0, 0x0c, 364, 1684, 364, 1024, 300, false);
+    build_nrf(buf, 0, 0, 0x0c, 364, 1684, 364, 1024, 364, false);
     buf[40] = NRF_FRAME_SOF; buf[41] = NRF_FRAME_LEN;
     g.t += 5000000ULL;
     anomaly_note_read(&g.a, 1031);
@@ -216,7 +216,7 @@ static void test_multi_sof_and_dt(void) {
     rig_t h; rig_init(&h);
     feed_clean(&h, 300);
     h.t += 40000000ULL;
-    feed(&h, 0, 0x0c, 364, 1684, 300, false);
+    feed(&h, 0, 0x0c, 364, 1684, 364, false);
     feed_clean(&h, 5);
     CHECK(h.a.events == 1 && h.a.ev_flag[ANOM_R_DT] == 1, "late arrival flagged by dt rule");
 }
@@ -258,7 +258,7 @@ static void test_duss_path_and_safety(void) {
     rig_t g; rig_init(&g);
     g.a.enabled = false;
     feed_clean(&g, 300);
-    feed(&g, 0, 0x0c, 364, 1684, 300, false);
+    feed(&g, 0, 0x0c, 364, 1684, 364, false);
     CHECK(g.a.events == 0 && g.a.frames_total == 0, "disabled detector does nothing");
     CHECK(g.st.count == 301, "decoding statistics unaffected by a disabled detector");
 }
@@ -266,8 +266,8 @@ static void test_duss_path_and_safety(void) {
 static void test_summary_output(void) {
     rig_t g; rig_init(&g);
     feed_clean(&g, 300);
-    feed(&g, 0, 0x5a, 364, 1684, 300, true);
-    feed(&g, 0, 0x5a, 364, 1684, 300, false);
+    feed(&g, 0, 0x5a, 364, 1684, 364, true);
+    feed(&g, 0, 0x5a, 364, 1684, 364, false);
     feed_clean(&g, 5);
     anomaly_print_summary(&g.a);
     char *t = log_text(&g);

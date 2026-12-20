@@ -298,6 +298,7 @@ static void test_nrf_classification(void) {
 
     /* Active stick frame with f[4]=1 stays a stick, but is counted as a signature variant */
     build_nrf_slot(slot, NRF_SLOT_OFFSET, 0x01, 900, 1100, 500, 1000, 1300, 0x0c, 0x08, false);
+    slot[NRF_SLOT_OFFSET + 5] = 0x02;
     slot[NRF_SLOT_OFFSET + 16] = 0x0c;
     refresh_chk(slot, NRF_SLOT_OFFSET);
     parse_nrf_read_buffer(slot, sizeof(slot), false, &st, &ring, 1010000000ULL);
@@ -328,6 +329,62 @@ static void test_nrf_classification(void) {
     slot_with(slot, REAL_OTHER0);
     parse_nrf_read_buffer(slot, sizeof(slot), true, &st, &ring, 2000000000ULL);
     CHECK(st.other_records == 2 && ring.head == head_before, "quiet mode counts other records without emitting");
+
+    pthread_cond_destroy(&ring.cv);
+    pthread_mutex_destroy(&ring.mtx);
+}
+
+
+static void test_nrf_signature_and_wheel_range(void) {
+    stats_t st;
+    stats_init(&st);
+    out_ring_t ring;
+    memset(&ring, 0, sizeof(ring));
+    pthread_mutex_init(&ring.mtx, NULL);
+    pthread_cond_init(&ring.cv, NULL);
+    ring.started = true;
+
+    uint8_t slot[NRF_COPY_LEN];
+    uint64_t t = 1000000000ULL;
+
+    /* f[4] took the values 0..5 on stick frames in a 120 s capture: none of them is a variant */
+    for (uint8_t b4 = 0; b4 <= 5; b4++) {
+        build_nrf_slot(slot, NRF_SLOT_OFFSET, b4, 900, 1100, 500, 1000, 1300, 0x0c, 0x08, false);
+        slot[NRF_SLOT_OFFSET + 5] = 0x02;
+        slot[NRF_SLOT_OFFSET + 16] = 0x0c;
+        refresh_chk(slot, NRF_SLOT_OFFSET);
+        parse_nrf_read_buffer(slot, sizeof(slot), false, &st, &ring, t += 5000000ULL);
+    }
+    CHECK(ring.head == 6 && st.stick_variants == 0, "f[4]=0..5 are all stick records, none counted as a variant");
+    for (size_t i = 0; i < 6; i++) CHECK(ring.buf[i].rec == REC_STICK && ring.buf[i].roll == 900, "f[4] sweep decodes as sticks");
+
+    /* f[4]=6 has not been seen: still a stick (in range) but counted as a variant */
+    build_nrf_slot(slot, NRF_SLOT_OFFSET, 6, 900, 1100, 500, 1000, 1300, 0x0c, 0x08, false);
+    slot[NRF_SLOT_OFFSET + 5] = 0x02;
+    slot[NRF_SLOT_OFFSET + 16] = 0x0c;
+    refresh_chk(slot, NRF_SLOT_OFFSET);
+    parse_nrf_read_buffer(slot, sizeof(slot), false, &st, &ring, t += 5000000ULL);
+    CHECK(ring.buf[6].rec == REC_STICK && st.stick_variants == 1, "f[4]=6 is kept as a stick and counted as a variant");
+
+    /* Wheel is range-checked like the other axes: full-travel values pass, out-of-range fails */
+    build_nrf_slot(slot, NRF_SLOT_OFFSET, 2, 1024, 1024, 364, 1024, 364, 0x0c, 0x08, false);
+    slot[NRF_SLOT_OFFSET + 5] = 0x02;
+    slot[NRF_SLOT_OFFSET + 16] = 0x0c;
+    refresh_chk(slot, NRF_SLOT_OFFSET);
+    parse_nrf_read_buffer(slot, sizeof(slot), false, &st, &ring, t += 5000000ULL);
+    CHECK(ring.buf[7].rec == REC_STICK && ring.buf[7].wheel == 364, "wheel at 364 is a stick");
+    build_nrf_slot(slot, NRF_SLOT_OFFSET, 2, 1024, 1024, 364, 1024, 1684, 0x0c, 0x08, false);
+    parse_nrf_read_buffer(slot, sizeof(slot), false, &st, &ring, t += 5000000ULL);
+    CHECK(ring.buf[8].rec == REC_STICK && ring.buf[8].wheel == 1684, "wheel at 1684 is a stick");
+
+    size_t head = ring.head;
+    build_nrf_slot(slot, NRF_SLOT_OFFSET, 2, 1024, 1024, 364, 1024, 2047, 0x0c, 0x08, false);
+    parse_nrf_read_buffer(slot, sizeof(slot), false, &st, &ring, t += 5000000ULL);
+    CHECK(st.unknown_records == 1 && ring.buf[head].rec == REC_UNKNOWN && ring.buf[head].wheel == 0,
+          "wheel outside 344..1704 is unknown and not decoded");
+    build_nrf_slot(slot, NRF_SLOT_OFFSET, 2, 1024, 1024, 364, 1024, 0, 0x0c, 0x08, false);
+    parse_nrf_read_buffer(slot, sizeof(slot), false, &st, &ring, t += 5000000ULL);
+    CHECK(st.unknown_records == 2, "wheel at 0 is unknown");
 
     pthread_cond_destroy(&ring.cv);
     pthread_mutex_destroy(&ring.mtx);
@@ -365,6 +422,7 @@ int main(void) {
     test_duss_decode_and_ring_capture();
     test_nrf_read_decode();
     test_nrf_classification();
+    test_nrf_signature_and_wheel_range();
     test_json_formatting();
     test_stats_seq_gaps_and_jitter();
     test_out_ring_overflow_nonblocking();
