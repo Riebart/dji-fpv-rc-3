@@ -14,6 +14,7 @@
 #define MAX_TIDS         512
 #define RING_CAP         8192
 #define OUT_RING_CAP     1024
+#define RAW_RING_CAP     256
 
 /* 37-byte DUSS RC uplink datagram (dji_gfsk_agent -> dji_sys mailbox 0x1c01) */
 #define DUSS_UPLINK_LEN  37
@@ -80,6 +81,26 @@ typedef struct {
     pthread_t       thread;
     bool            started;
 } out_ring_t;
+
+typedef struct {
+    uint64_t t_ns;
+    uint32_t ret_len;
+    uint32_t copy_len;
+    uint8_t  data[MAX_PAYLOAD_COPY];
+} raw_record_t;
+
+typedef struct {
+    raw_record_t    *buf;
+    size_t           cap;
+    size_t           head;
+    size_t           tail;
+    uint64_t         dropped;
+    bool             done;
+    pthread_mutex_t  mtx;
+    pthread_cond_t   cv;
+    pthread_t        thread;
+    bool             started;
+} raw_ring_t;
 
 typedef enum {
     CAP_NONE = 0,
@@ -151,6 +172,12 @@ bool     out_ring_init(out_ring_t *r);
 bool     out_ring_try_push(out_ring_t *r, const decoded_frame_t *f);
 uint64_t out_ring_dropped(out_ring_t *r);
 void     out_ring_shutdown(out_ring_t *r);
+
+bool     raw_ring_init(raw_ring_t *r, size_t cap);
+bool     raw_ring_try_push(raw_ring_t *r, uint64_t t_ns, uint32_t ret_len,
+                           const uint8_t *data, uint32_t copy_len);
+uint64_t raw_ring_dropped(raw_ring_t *r);
+void     raw_ring_shutdown(raw_ring_t *r);
 
 /* stats.c */
 void    stats_init(stats_t *s);

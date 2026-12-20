@@ -40,6 +40,7 @@ int main(int argc, char **argv) {
     tap_mode_t mode = MODE_DUSS_SEND;
     int explicit_fd = -1;
     bool quiet = false;
+    size_t raw_dump_len = 0;
     double report_interval_s = 2.0;
     double expected_hz = 199.0;
     double prune_after_s = 1.0;
@@ -53,6 +54,10 @@ int main(int argc, char **argv) {
             mode = MODE_NRF_READ;
             nrf_dev = argv[++i];
         }
+        else if (strcmp(argv[i], "--raw-dump") == 0 && i + 1 < argc) {
+            raw_dump_len = (size_t)strtoul(argv[++i], NULL, 10);
+            if (raw_dump_len > MAX_PAYLOAD_COPY) raw_dump_len = MAX_PAYLOAD_COPY;
+        }
         else if (strcmp(argv[i], "--fd") == 0 && i + 1 < argc) explicit_fd = atoi(argv[++i]);
         else if (strcmp(argv[i], "--quiet") == 0) quiet = true;
         else if (strcmp(argv[i], "--report") == 0 && i + 1 < argc) report_interval_s = atof(argv[++i]);
@@ -63,8 +68,8 @@ int main(int argc, char **argv) {
         } else {
             fprintf(stderr,
                     "Usage: %s [--name <comm>] [--mailbox <@/duss/mb/...>] [--read-nrf] [--nrf-dev <path>] "
-                    "[--fd <n>] [--report <sec>] [--expected-hz <hz>] [--prune-after <sec>] "
-                    "[--duration <sec>] [--quiet]\n",
+                    "[--raw-dump <max_bytes>] [--fd <n>] [--report <sec>] [--expected-hz <hz>] "
+                    "[--prune-after <sec>] [--duration <sec>] [--quiet]\n",
                     argv[0]);
             return 2;
         }
@@ -99,11 +104,11 @@ int main(int argc, char **argv) {
     }
 
     if (mode == MODE_NRF_READ) {
-        fprintf(stderr, "target: pid=%d (%s) mode=read-nrf dev=%s fd=%d\n",
-                pid, proc_name, nrf_dev, target_fd);
+        fprintf(stderr, "target: pid=%d (%s) mode=read-nrf dev=%s fd=%d raw_dump=%zu\n",
+                pid, proc_name, nrf_dev, target_fd, raw_dump_len);
     } else {
-        fprintf(stderr, "target: pid=%d (%s) mode=duss-send mailbox=%s inode=%s fd=%d\n",
-                pid, proc_name, mailbox, inode[0] ? inode : "manual", target_fd);
+        fprintf(stderr, "target: pid=%d (%s) mode=duss-send mailbox=%s inode=%s fd=%d raw_dump=%zu\n",
+                pid, proc_name, mailbox, inode[0] ? inode : "manual", target_fd, raw_dump_len);
     }
 
     struct sigaction sa;
@@ -117,10 +122,20 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
 
     out_ring_t out_ring;
+    raw_ring_t raw_ring;
     memset(&out_ring, 0, sizeof(out_ring));
-    if (!quiet && !out_ring_init(&out_ring)) {
-        fprintf(stderr, "error: failed to start output writer thread\n");
-        return 1;
+    memset(&raw_ring, 0, sizeof(raw_ring));
+
+    if (raw_dump_len > 0) {
+        if (!raw_ring_init(&raw_ring, RAW_RING_CAP)) {
+            fprintf(stderr, "error: failed to start raw dump writer thread\n");
+            return 1;
+        }
+    } else if (!quiet) {
+        if (!out_ring_init(&out_ring)) {
+            fprintf(stderr, "error: failed to start output writer thread\n");
+            return 1;
+        }
     }
 
     tid_table_t tids;
@@ -129,6 +144,7 @@ int main(int argc, char **argv) {
     if (tids.count == 0) {
         fprintf(stderr, "error: failed to PTRACE_SEIZE any thread of PID %d\n", pid);
         out_ring_shutdown(&out_ring);
+        raw_ring_shutdown(&raw_ring);
         return 1;
     }
 
@@ -170,6 +186,7 @@ int main(int argc, char **argv) {
 
             if (sig & 0x80) {
                 size_t captured_len = 0;
+                uint32_t captured_ret = 0;
                 uint64_t captured_ts = 0;
 
                 struct user_regs_struct regs;
@@ -236,8 +253,11 @@ int main(int argc, char **argv) {
                                 stats.failed_syscalls++;
                             } else if (ret > 0) {
                                 stats.syscall_events++;
+                                captured_ret = (uint32_t)ret;
                                 size_t limit = (size_t)ret;
-                                if (mode == MODE_NRF_READ && limit > NRF_COPY_LEN) {
+                                if (raw_dump_len > 0) {
+                                    if (limit > raw_dump_len) limit = raw_dump_len;
+                                } else if (mode == MODE_NRF_READ && limit > NRF_COPY_LEN) {
                                     limit = NRF_COPY_LEN;
                                 }
                                 if (limit > sizeof(payload_buf)) limit = sizeof(payload_buf);
@@ -271,7 +291,11 @@ int main(int argc, char **argv) {
                 stats_record_stop(&stats, now_ns() - t_stop);
 
                 if (captured_len > 0) {
-                    if (mode == MODE_NRF_READ) {
+                    if (raw_dump_len > 0) {
+                        stats_record_msg(&stats, captured_ts, 0, false);
+                        raw_ring_try_push(&raw_ring, captured_ts, captured_ret,
+                                          payload_buf, (uint32_t)captured_len);
+                    } else if (mode == MODE_NRF_READ) {
                         parse_nrf_read_buffer(payload_buf, captured_len, quiet, &stats,
                                               &out_ring, captured_ts);
                     } else {
@@ -295,13 +319,16 @@ int main(int argc, char **argv) {
             pruned = true;
         }
         if (report_interval_s > 0.0 && (double)(now - last_report_ns) / 1e9 >= report_interval_s) {
-            stats_print(&stats, out_ring_dropped(&out_ring), expected_hz, true);
+            uint64_t dropped = (raw_dump_len > 0) ? raw_ring_dropped(&raw_ring) : out_ring_dropped(&out_ring);
+            stats_print(&stats, dropped, expected_hz, true);
             last_report_ns = now;
         }
     }
 
     detach_all_threads(&tids);
-    stats_print(&stats, out_ring_dropped(&out_ring), expected_hz, false);
+    uint64_t dropped = (raw_dump_len > 0) ? raw_ring_dropped(&raw_ring) : out_ring_dropped(&out_ring);
+    stats_print(&stats, dropped, expected_hz, false);
     out_ring_shutdown(&out_ring);
+    raw_ring_shutdown(&raw_ring);
     return 0;
 }
