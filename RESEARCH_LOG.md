@@ -155,11 +155,35 @@ Bit-toggle maps (`verify_wheel_yaw_packing.py`) resolved the seam:
   - Replaced the unresolvable `android-actions/setup-ndk` action in `.github/workflows/build-duss-ptrace-tap.yml` with NDK `r27c` download/extract + `actions/cache@v4` (API 29 `aarch64-linux-android-clang`, `-pie`).
   - Removed the invalid `${{ runner.tool_cache }}` expression in favor of a workspace-relative `NDK_DIR` (`android-ndk-r27c`).
   - Fixed the `NT_PRSTATUS` compile failure by adding `#include <elf.h>` (with a fallback guard) in `duss_ptrace_tap.c`.
-- **Open risks & next validation:** `PTRACE_SYSCALL` still incurs two stops per traced syscall across the tracee, so 100 Hz pacing/jitter must be bench-verified against bursty `epoll_wait`/`read`/`eventfd` loops; `sendmsg`/`writev` scatter-gather copies and full `/proc/<pid>/task` thread seeding remain future extensions.
+- **Open risks & next validation:** `PTRACE_SYSCALL` still incurs two stops per traced syscall across the tracee, so 100 Hz pacing/jitter must be bench-verified against bursty `epoll_wait`/`read`/`eventfd` loops; `sendmsg`/`writev` scatter-gather copies and full `/proc/<pid>/task` thread seeding remain future extensions. (Update: the mailbox path never reached that rate; see the next section.)
+
+## DUSS Mailbox Direct Reads (`MODE_DUSS_SEND`) and the ~20 Hz Ceiling
+
+### What the DUSS path is
+The first collector mode (`MODE_DUSS_SEND`, the original `duss_ptrace_tap`) does not read the radio. It traces `dji_gfsk_agent`'s outbound `sendto`-style syscalls on the DUSS mailbox socket and decodes the RC datagram it hands to the mailbox bus. Constants from `duss_tap.h`:
+- **Datagram:** 37 bytes (`DUSS_UPLINK_LEN`), described in the header as the `dji_gfsk_agent` → `dji_sys` RC uplink (mailbox `0x1c01`).
+- **Header checks used for acceptance:** bytes `0..3` = `21 12 ad de`, `buf[6] == 0x00`, `buf[7] == 0x1c` (RC class), `buf[8..9] == 03 0e` (sender). Frames starting with `0x55` (V1) and any other class or sender are counted as `non_rc_datagrams` and rejected (covered by unit tests).
+- **Sequence:** `buf[12]` is an 8-bit sequence counter; the stats code tracks gaps with wraparound handling (254→255→0→1 is not a gap).
+- **Sticks and wheel:** 11-bit LSB-first at datagram bit offsets 200 (roll), 211 (pitch), 222 (throttle), 233 (yaw), 244 (wheel). Switches: `sw2 = buf[34]`, `sw1 = buf[36] & 0x0c`.
+
+### Approaches tried on the mailbox, and why each stopped
+- **Direct subscription or draining of `@/duss/mb/0xe03`:** ruled out. Abstract `SOCK_DGRAM` endpoints cannot be passively mirrored (`bind()` returns `EADDRINUSE`; a second `recvfrom()` steals datagrams from the real consumer).
+- **`strace` on `dji_gfsk_agent`:** too noisy and slow (see section 7: roughly 199 Hz without it, about 20 Hz under it).
+- **Userspace `ptrace` tap on the mailbox send path (`duss_ptrace_tap.c`, later `duss_ptrace_collector` `MODE_DUSS_SEND`):** works as a non-consuming tap with jitter, sequence-gap and copy-latency telemetry, and the unit tests above validate the decoder. It captures what the agent actually sends.
+
+### The 20 Hz limitation
+- **Finding:** RC messages on the DUSS mailbox are limited to about **20 Hz in all conditions tested**, regardless of how the tap is attached or how the sticks are moved. The NRF slave stream that feeds the agent runs at about **199 Hz**, roughly 10x faster.
+- **Consequence for the tap design:** a mailbox tap cannot recover the missing samples, because the lower rate is a property of what the agent emits, not of the tracer. Roughly 50 ms between samples is too coarse and too jittery for game-style input, so the earlier 100 Hz pacing goal for the mailbox path was not reachable.
+- **Hypothesis (unverified):** `dji_gfsk_agent` decimates or batches the ~199 Hz NRF input before forwarding to DUSS. Not confirmed; the agent binary was not disassembled and no per-run capture of this decimation is stored in the repo.
+- **Evidence gap:** the 20 Hz figure comes from interactive observation during the investigation. Raw capture files and exact commands for it are not recorded here, so add a reference capture and the tap's own `stats_print` output (interval rate, min/max `dt`) when it is re-measured.
+
+### Decision
+Because of the 20 Hz ceiling on the mailbox, the investigation moved to tracing the agent's own `read()` of `/dev/slave_nrf52810_rx` (fd 5) with `ptrace`, implemented in C inside the same collector (`MODE_NRF_READ`, `--read-nrf`). That path sees every frame the agent reads (about 199 Hz) without competing for the device. The mailbox mode is kept as a cross-check and for sequence-gap analysis, since the NRF frames carry no sequence counter (the collector synthesizes one from the frame count).
 
 ## Direct `read()` Tap of `/dev/slave_nrf52810_rx` via `ptrace` (`duss_ptrace_collector --read-nrf`)
 
 ### Motivation and hypotheses
+- **Why this path:** the DUSS mailbox is capped at about 20 Hz (previous section), so the only way to see the full ~199 Hz input without disturbing the agent is to observe its reads of the NRF slave device.
 - **H1 – A passive `ptrace` tap can observe NRF frames without consuming them.** Sections 6–7 ruled out a second direct reader (steals/splits frames, starves `dji_gfsk_agent`) and `strace` (about 199 Hz drops to about 20 Hz). Tracing the *consumer's own* `read()` syscalls and copying the returned buffer from its address space avoids both. Status: supported by the live test below; the tap does not issue its own reads on the device.
 - **H2 – Per-stop overhead is small enough not to disturb a ~200 Hz stream.** Status: measured average stop time about 33 µs; worst-case/p99 under load not recorded in this log.
 - **H3 – Only some threads in `dji_gfsk_agent` ever read fd 5, so the others can be detached after a warm-up.** Implemented as `prune_idle_threads()` (detach threads that never issued `read()` on the target fd once at least one sender thread is known). Status: implemented; long-run behavior if the reader thread changes is untested.
@@ -182,7 +206,7 @@ Original single-file `duss_ptrace_tap.c` was split into modules: `main.c`, `ptra
 - **Read geometry:** the frame returned to `dji_gfsk_agent` in the traced `read()` is a 1031-byte read whose `0x96 0x14` frame sits at **offset 0**, not at `+0x20` as in the raw `cat | xxd` slot view. The decoder therefore tries offset `0`, then `+0x20`, then scans for `0x96 0x14`.
 - **Checksum correction:** the valid rule is `frame[3] == sum(frame[5..19]) & 0xFF`. `frame[4]` is excluded. Fix landed in commit `37d6ca0` (supersedes the `frame[4:20]` rule in section 1).
 - **Live result after the fix (5-second run on device):** about **199 Hz**, **995 valid frames**, `other=3` (non-matching reads), `drop_out=0`, average ptrace stop about **33 µs**.
-- **Rate comparison:** about 199 Hz via ptrace tap vs about 20 Hz under `strace` (section 7).
+- **Rate comparison:** about 199 Hz via the NRF read tap vs about 20 Hz on the DUSS mailbox and under `strace` (section 7).
 - **Decoded fields:** five 11-bit LSB-first channels at payload bit offsets 32 (roll), 43 (pitch), 54 (throttle), 65 (yaw), 76 (wheel); raw switch bytes `frame[18]` and `frame[19]`; nominal stick range `364..1684`, center `1024`.
 
 ### Tests and experiments run
