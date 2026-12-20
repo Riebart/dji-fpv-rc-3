@@ -119,29 +119,32 @@ bool find_unix_inode_for_name(const char *abstract_name, char *out_ino, size_t o
     return ok;
 }
 
-int find_fd_for_inode(pid_t pid, const char *inode) {
+int find_fd_for_path(pid_t pid, const char *target_path) {
     char dirpath[128];
     snprintf(dirpath, sizeof(dirpath), "/proc/%d/fd", pid);
     DIR *d = opendir(dirpath);
     if (!d) return -1;
 
-    char needle[128];
-    snprintf(needle, sizeof(needle), "socket:[%s]", inode);
-
     struct dirent *ent;
     int result = -1;
     while ((ent = readdir(d)) != NULL) {
         if (!isdigit((unsigned char)ent->d_name[0])) continue;
-        char linkpath[320], target[256];
+        char linkpath[512], target[256];
         snprintf(linkpath, sizeof(linkpath), "%s/%s", dirpath, ent->d_name);
         ssize_t n = readlink(linkpath, target, sizeof(target) - 1);
         if (n <= 0) continue;
         target[n] = '\0';
-        if (strcmp(target, needle) == 0) {
+        if (strcmp(target, target_path) == 0) {
             result = atoi(ent->d_name);
             break;
         }
     }
     closedir(d);
     return result;
+}
+
+int find_fd_for_inode(pid_t pid, const char *inode) {
+    char needle[128];
+    snprintf(needle, sizeof(needle), "socket:[%s]", inode);
+    return find_fd_for_path(pid, needle);
 }

@@ -32,6 +32,24 @@
 #define BIT_YAW          233
 #define BIT_WHEEL        244
 
+/* 20-byte 0x96 0x14 GFSK frame from /dev/slave_nrf52810_rx (at offset +0x20) */
+#define NRF_FRAME_SOF    0x96
+#define NRF_FRAME_LEN    0x14
+#define NRF_SLOT_OFFSET  0x20
+#define NRF_COPY_LEN     64
+
+/* 11-bit LSB-first bit offsets inside 16-byte payload (frame[4..19]) */
+#define NRF_BIT_ROLL     32
+#define NRF_BIT_PITCH    43
+#define NRF_BIT_THROTTLE 54
+#define NRF_BIT_YAW      65
+#define NRF_BIT_WHEEL    76
+
+typedef enum {
+    MODE_DUSS_SEND = 0,
+    MODE_NRF_READ  = 1
+} tap_mode_t;
+
 static inline uint64_t now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -126,6 +144,7 @@ typedef struct {
 pid_t find_pid_by_name(const char *target_name);
 bool  find_unix_inode_for_name(const char *abstract_name, char *out_ino, size_t out_sz);
 int   find_fd_for_inode(pid_t pid, const char *inode);
+int   find_fd_for_path(pid_t pid, const char *target_path);
 
 /* out_ring.c */
 bool     out_ring_init(out_ring_t *r);
@@ -137,13 +156,16 @@ void     out_ring_shutdown(out_ring_t *r);
 void    stats_init(stats_t *s);
 void    stats_record_copy(stats_t *s, uint64_t dt_ns);
 void    stats_record_stop(stats_t *s, uint64_t dt_ns);
-uint8_t stats_record_msg(stats_t *s, uint64_t t_ns, uint8_t seq);
+uint8_t stats_record_msg(stats_t *s, uint64_t t_ns, uint8_t seq, bool track_seq);
 void    stats_print(stats_t *s, uint64_t dropped_out, double expected_hz, bool reset_interval);
 
 /* duss_decode.c */
 void parse_duss_rc_datagram(const uint8_t *buf, size_t len,
                             bool quiet, stats_t *stats,
                             out_ring_t *out_ring, uint64_t t_ns);
+void parse_nrf_read_buffer(const uint8_t *buf, size_t len,
+                           bool quiet, stats_t *stats,
+                           out_ring_t *out_ring, uint64_t t_ns);
 
 /* ptrace_core.c */
 tid_state_t *tid_table_get_or_add(tid_table_t *tbl, pid_t tid, bool *created);

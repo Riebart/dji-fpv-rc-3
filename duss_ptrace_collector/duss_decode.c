@@ -29,7 +29,7 @@ void parse_duss_rc_datagram(const uint8_t *buf, size_t len,
     }
 
     uint8_t seq = buf[12];
-    uint8_t gap = stats_record_msg(stats, t_ns, seq);
+    uint8_t gap = stats_record_msg(stats, t_ns, seq, true);
 
     if (!quiet) {
         decoded_frame_t f;
@@ -43,6 +43,58 @@ void parse_duss_rc_datagram(const uint8_t *buf, size_t len,
         f.sw2      = buf[34];
         f.sw1      = (uint8_t)(buf[36] & 0x0c);
         f.seq_gap  = gap;
+        out_ring_try_push(out_ring, &f);
+    }
+}
+
+void parse_nrf_read_buffer(const uint8_t *buf, size_t len,
+                           bool quiet, stats_t *stats,
+                           out_ring_t *out_ring, uint64_t t_ns) {
+    const uint8_t *frame = NULL;
+    if (len >= NRF_SLOT_OFFSET + NRF_FRAME_LEN &&
+        buf[NRF_SLOT_OFFSET] == NRF_FRAME_SOF &&
+        buf[NRF_SLOT_OFFSET + 1] == NRF_FRAME_LEN) {
+        frame = buf + NRF_SLOT_OFFSET;
+    } else {
+        for (size_t i = 0; i + NRF_FRAME_LEN <= len; i++) {
+            if (buf[i] == NRF_FRAME_SOF && buf[i + 1] == NRF_FRAME_LEN) {
+                frame = buf + i;
+                break;
+            }
+        }
+    }
+
+    if (!frame) {
+        stats->non_rc_datagrams++;
+        return;
+    }
+
+    /* Additive checksum: sum(frame[4..19]) & 0xFF == frame[3] */
+    uint8_t sum = 0;
+    for (int i = 4; i < NRF_FRAME_LEN; i++) {
+        sum = (uint8_t)(sum + frame[i]);
+    }
+    if (sum != frame[3]) {
+        stats->non_rc_datagrams++;
+        return;
+    }
+
+    const uint8_t *payload = frame + 4;
+    stats_record_msg(stats, t_ns, 0, false);
+
+    if (!quiet) {
+        decoded_frame_t f;
+        f.t_ns     = t_ns;
+        f.seq      = (uint8_t)(stats->count & 0xffu);
+        f.roll     = extract_u11_lsb(payload, 16, NRF_BIT_ROLL);
+        f.pitch    = extract_u11_lsb(payload, 16, NRF_BIT_PITCH);
+        f.throttle = extract_u11_lsb(payload, 16, NRF_BIT_THROTTLE);
+        f.yaw      = extract_u11_lsb(payload, 16, NRF_BIT_YAW);
+        f.wheel    = extract_u11_lsb(payload, 16, NRF_BIT_WHEEL);
+        /* Raw switch bytes from /dev/slave_nrf52810_rx: frame[18] & frame[19] */
+        f.sw2      = frame[18];
+        f.sw1      = frame[19];
+        f.seq_gap  = 0;
         out_ring_try_push(out_ring, &f);
     }
 }
