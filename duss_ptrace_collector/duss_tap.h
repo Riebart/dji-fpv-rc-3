@@ -128,6 +128,8 @@ typedef struct {
     size_t      count;
 } tid_table_t;
 
+struct anomaly; /* anomaly.h */
+
 typedef struct {
     uint64_t count;
     uint64_t interval_count;
@@ -159,6 +161,8 @@ typedef struct {
     uint64_t stop_samples;
     uint64_t sum_stop_ns;
     uint64_t max_stop_ns;
+
+    struct anomaly *anom; /* optional spurious-frame watcher (NULL = off) */
 } stats_t;
 
 /* proc_lookup.c */

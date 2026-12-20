@@ -1,4 +1,5 @@
 #include "duss_tap.h"
+#include "anomaly.h"
 
 static uint16_t extract_u11_lsb(const uint8_t *p, size_t len, int bitstart) {
     uint16_t v = 0;
@@ -30,6 +31,8 @@ void parse_duss_rc_datagram(const uint8_t *buf, size_t len,
 
     uint8_t seq = buf[12];
     uint8_t gap = stats_record_msg(stats, t_ns, seq, true);
+
+    if (stats->anom) anomaly_on_duss_frame(stats->anom, buf, len, t_ns);
 
     if (!quiet) {
         decoded_frame_t f;
@@ -70,6 +73,7 @@ void parse_nrf_read_buffer(const uint8_t *buf, size_t len,
 
     if (!frame) {
         stats->non_rc_datagrams++;
+        if (stats->anom) anomaly_on_reject(stats->anom, buf, len, ANOM_NO_OFF, "no-SOF", t_ns);
         return;
     }
 
@@ -80,11 +84,16 @@ void parse_nrf_read_buffer(const uint8_t *buf, size_t len,
     }
     if (sum != frame[3]) {
         stats->non_rc_datagrams++;
+        if (stats->anom) {
+            anomaly_on_reject(stats->anom, buf, len, (size_t)(frame - buf), "bad-checksum", t_ns);
+        }
         return;
     }
 
     const uint8_t *payload = frame + 4;
     stats_record_msg(stats, t_ns, 0, false);
+
+    if (stats->anom) anomaly_on_nrf_frame(stats->anom, buf, len, (size_t)(frame - buf), t_ns);
 
     if (!quiet) {
         decoded_frame_t f;
