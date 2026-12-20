@@ -1,6 +1,8 @@
 #include "duss_tap.h"
 #include "anomaly.h"
 
+#include <string.h>
+
 static uint16_t extract_u11_lsb(const uint8_t *p, size_t len, int bitstart) {
     uint16_t v = 0;
     for (int i = 0; i < 11; i++) {
@@ -36,6 +38,7 @@ void parse_duss_rc_datagram(const uint8_t *buf, size_t len,
 
     if (!quiet) {
         decoded_frame_t f;
+        memset(&f, 0, sizeof(f));
         f.t_ns     = t_ns;
         f.seq      = seq;
         f.roll     = extract_u11_lsb(buf, len, BIT_ROLL);
@@ -48,6 +51,32 @@ void parse_duss_rc_datagram(const uint8_t *buf, size_t len,
         f.seq_gap  = gap;
         out_ring_try_push(out_ring, &f);
     }
+}
+
+rec_kind_t nrf_classify_frame(const uint8_t *frame, uint16_t ch[5]) {
+    const uint8_t *payload = frame + 4;
+    uint16_t v[5];
+    v[0] = extract_u11_lsb(payload, 16, NRF_BIT_ROLL);
+    v[1] = extract_u11_lsb(payload, 16, NRF_BIT_PITCH);
+    v[2] = extract_u11_lsb(payload, 16, NRF_BIT_THROTTLE);
+    v[3] = extract_u11_lsb(payload, 16, NRF_BIT_YAW);
+    v[4] = extract_u11_lsb(payload, 16, NRF_BIT_WHEEL);
+    if (ch) memcpy(ch, v, sizeof(v));
+
+    if (frame[4] == NRF_OTHER0_B4 && frame[7] == NRF_OTHER0_B7 &&
+        frame[16] == NRF_OTHER0_B16 && frame[17] == NRF_OTHER0_B17) {
+        return REC_OTHER;
+    }
+    /* Roll, pitch, throttle and yaw have a known range; the wheel range is not established */
+    for (int i = 0; i < 4; i++) {
+        if (v[i] < NRF_STICK_MIN || v[i] > NRF_STICK_MAX) return REC_UNKNOWN;
+    }
+    return REC_STICK;
+}
+
+/* Signature of the stick frames seen so far (f[4] is 0 idle, 1 while sticks move) */
+bool nrf_stick_signature_ok(const uint8_t *frame) {
+    return frame[4] <= 1 && frame[7] == 0x00 && frame[16] == 0x0c && frame[17] == 0x00;
 }
 
 void parse_nrf_read_buffer(const uint8_t *buf, size_t len,
@@ -90,24 +119,47 @@ void parse_nrf_read_buffer(const uint8_t *buf, size_t len,
         return;
     }
 
-    const uint8_t *payload = frame + 4;
     stats_record_msg(stats, t_ns, 0, false);
 
-    if (stats->anom) anomaly_on_nrf_frame(stats->anom, buf, len, (size_t)(frame - buf), t_ns);
+    uint16_t ch[5];
+    rec_kind_t rec = nrf_classify_frame(frame, ch);
 
-    if (!quiet) {
+    if (rec == REC_STICK) {
+        if (!nrf_stick_signature_ok(frame)) stats->stick_variants++;
+        if (stats->anom) anomaly_on_nrf_frame(stats->anom, buf, len, (size_t)(frame - buf), t_ns);
+
+        if (!quiet) {
+            decoded_frame_t f;
+            memset(&f, 0, sizeof(f));
+            f.t_ns     = t_ns;
+            f.seq      = (uint8_t)(stats->count & 0xffu);
+            f.roll     = ch[0];
+            f.pitch    = ch[1];
+            f.throttle = ch[2];
+            f.yaw      = ch[3];
+            f.wheel    = ch[4];
+            /* Raw switch bytes from /dev/slave_nrf52810_rx: frame[18] & frame[19] */
+            f.sw2      = frame[18];
+            f.sw1      = frame[19];
+            f.rec      = REC_STICK;
+            out_ring_try_push(out_ring, &f);
+        }
+        return;
+    }
+
+    /* Not stick data: never decode it as channels and never feed it to the anomaly watcher */
+    if (rec == REC_OTHER) stats->other_records++;
+    else stats->unknown_records++;
+
+    /* Unknown frames are rare by design; cap the output so a mode change cannot flood it */
+    bool emit = rec == REC_OTHER || stats->unknown_records <= 32 || stats->unknown_records % 100 == 0;
+    if (!quiet && emit) {
         decoded_frame_t f;
-        f.t_ns     = t_ns;
-        f.seq      = (uint8_t)(stats->count & 0xffu);
-        f.roll     = extract_u11_lsb(payload, 16, NRF_BIT_ROLL);
-        f.pitch    = extract_u11_lsb(payload, 16, NRF_BIT_PITCH);
-        f.throttle = extract_u11_lsb(payload, 16, NRF_BIT_THROTTLE);
-        f.yaw      = extract_u11_lsb(payload, 16, NRF_BIT_YAW);
-        f.wheel    = extract_u11_lsb(payload, 16, NRF_BIT_WHEEL);
-        /* Raw switch bytes from /dev/slave_nrf52810_rx: frame[18] & frame[19] */
-        f.sw2      = frame[18];
-        f.sw1      = frame[19];
-        f.seq_gap  = 0;
+        memset(&f, 0, sizeof(f));
+        f.t_ns = t_ns;
+        f.rec = (uint8_t)rec;
+        f.other_kind = 0;
+        memcpy(f.raw, frame, NRF_FRAME_LEN);
         out_ring_try_push(out_ring, &f);
     }
 }

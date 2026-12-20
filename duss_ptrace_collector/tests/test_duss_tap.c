@@ -244,10 +244,128 @@ static void test_proc_lookup_self(void) {
     CHECK(!ok, "find_unix_inode_for_name returns false for missing socket");
 }
 
+/* Frames captured from a real controller (idle sticks), see the raw-dump analysis */
+static const uint8_t REAL_IDLE_STICK[NRF_FRAME_LEN] = {
+    0x96, 0x14, 0x00, 0xe9, 0x00, 0x02, 0x00, 0x00, 0x00, 0x04,
+    0x20, 0x5b, 0x00, 0x08, 0x40, 0x00, 0x0c, 0x00, 0x0c, 0x08
+};
+static const uint8_t REAL_OTHER0[NRF_FRAME_LEN] = {
+    0x96, 0x14, 0x00, 0x7e, 0x02, 0x02, 0x00, 0x01, 0x91, 0x90,
+    0x26, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1c, 0xee, 0x2a, 0x00
+};
+
+static void slot_with(uint8_t slot[NRF_COPY_LEN], const uint8_t frame[NRF_FRAME_LEN]) {
+    memset(slot, 0, NRF_COPY_LEN);
+    memcpy(slot + NRF_SLOT_OFFSET, frame, NRF_FRAME_LEN);
+}
+
+static void refresh_chk(uint8_t slot[NRF_COPY_LEN], size_t off) {
+    uint8_t s = 0;
+    for (int i = 5; i < NRF_FRAME_LEN; i++) s = (uint8_t)(s + slot[off + (size_t)i]);
+    slot[off + 3] = s;
+}
+
+static void test_nrf_classification(void) {
+    stats_t st;
+    stats_init(&st);
+    out_ring_t ring;
+    memset(&ring, 0, sizeof(ring));
+    pthread_mutex_init(&ring.mtx, NULL);
+    pthread_cond_init(&ring.cv, NULL);
+    ring.started = true;
+
+    uint8_t slot[NRF_COPY_LEN];
+    uint8_t chk = 0;
+    for (int i = 5; i < NRF_FRAME_LEN; i++) chk = (uint8_t)(chk + REAL_OTHER0[i]);
+    CHECK(chk == REAL_OTHER0[3], "captured other0 record has a valid checksum (checksum cannot reject it)");
+
+    slot_with(slot, REAL_IDLE_STICK);
+    parse_nrf_read_buffer(slot, sizeof(slot), false, &st, &ring, 1000000000ULL);
+    CHECK(ring.head == 1 && ring.buf[0].rec == REC_STICK, "real idle frame is a stick record");
+    CHECK(ring.buf[0].roll == 1024 && ring.buf[0].pitch == 1024 && ring.buf[0].throttle == 364 &&
+          ring.buf[0].yaw == 1024 && ring.buf[0].wheel == 1024, "real idle frame decodes to centred sticks");
+    CHECK(st.stick_variants == 0 && st.other_records == 0, "idle frame matches the known stick signature");
+
+    slot_with(slot, REAL_OTHER0);
+    parse_nrf_read_buffer(slot, sizeof(slot), false, &st, &ring, 1005000000ULL);
+    CHECK(st.count == 2, "other0 still counts toward the frame rate");
+    CHECK(st.other_records == 1 && st.unknown_records == 0, "other0 counted as other");
+    CHECK(ring.head == 2 && ring.buf[1].rec == REC_OTHER, "other0 pushed as an other record");
+    CHECK(ring.buf[1].roll == 0 && ring.buf[1].wheel == 0 && ring.buf[1].pitch == 0,
+          "other0 is not decoded into channel values");
+    CHECK(ring.buf[1].raw[10] == 0x26 && memcmp(ring.buf[1].raw, REAL_OTHER0, NRF_FRAME_LEN) == 0,
+          "other0 carries its raw bytes");
+
+    /* Active stick frame with f[4]=1 stays a stick, but is counted as a signature variant */
+    build_nrf_slot(slot, NRF_SLOT_OFFSET, 0x01, 900, 1100, 500, 1000, 1300, 0x0c, 0x08, false);
+    slot[NRF_SLOT_OFFSET + 16] = 0x0c;
+    refresh_chk(slot, NRF_SLOT_OFFSET);
+    parse_nrf_read_buffer(slot, sizeof(slot), false, &st, &ring, 1010000000ULL);
+    CHECK(ring.head == 3 && ring.buf[2].rec == REC_STICK && ring.buf[2].roll == 900, "f[4]=1 frame stays a stick record");
+    CHECK(st.stick_variants == 0, "f[4]=1 is within the known stick signature");
+
+    build_nrf_slot(slot, NRF_SLOT_OFFSET, 0x00, 900, 1100, 500, 1000, 1300, 0x0c, 0x08, false);
+    slot[NRF_SLOT_OFFSET + 16] = 0x2c;
+    refresh_chk(slot, NRF_SLOT_OFFSET);
+    parse_nrf_read_buffer(slot, sizeof(slot), false, &st, &ring, 1015000000ULL);
+    CHECK(ring.buf[3].rec == REC_STICK && st.stick_variants == 1, "in-range frame with an unusual byte is kept and counted as a variant");
+
+    /* Out-of-range frame that is not other0 -> unknown, not decoded */
+    build_nrf_slot(slot, NRF_SLOT_OFFSET, 0x03, 145, 1234, 0, 0, 0, 0x2a, 0x00, false);
+    parse_nrf_read_buffer(slot, sizeof(slot), false, &st, &ring, 1020000000ULL);
+    CHECK(st.unknown_records == 1 && ring.buf[4].rec == REC_UNKNOWN && ring.buf[4].roll == 0, "out-of-range unknown frame is not decoded");
+
+    /* Unknown output is capped: first 32, then every 100th */
+    size_t before = ring.head;
+    for (int i = 0; i < 80; i++) {
+        parse_nrf_read_buffer(slot, sizeof(slot), false, &st, &ring, 1025000000ULL + (uint64_t)i * 5000000ULL);
+    }
+    CHECK(st.unknown_records == 81, "all unknown frames are counted");
+    CHECK(ring.head - before == 31, "unknown output is rate-limited after 32 records");
+
+    /* Quiet mode counts but does not emit */
+    size_t head_before = ring.head;
+    slot_with(slot, REAL_OTHER0);
+    parse_nrf_read_buffer(slot, sizeof(slot), true, &st, &ring, 2000000000ULL);
+    CHECK(st.other_records == 2 && ring.head == head_before, "quiet mode counts other records without emitting");
+
+    pthread_cond_destroy(&ring.cv);
+    pthread_mutex_destroy(&ring.mtx);
+}
+
+static void test_json_formatting(void) {
+    char line[512];
+    decoded_frame_t f;
+    memset(&f, 0, sizeof(f));
+    f.t_ns = 5; f.seq = 3; f.roll = 1; f.pitch = 2; f.throttle = 3; f.yaw = 4; f.wheel = 5; f.sw1 = 6; f.sw2 = 7;
+    format_frame_json(&f, line, sizeof(line));
+    CHECK(strcmp(line, "{\"t_ns\":5,\"seq\":3,\"roll\":1,\"pitch\":2,\"throttle\":3,\"yaw\":4,\"wheel\":5,\"sw1\":6,\"sw2\":7,\"gap\":0}") == 0,
+          "stick JSON line format is unchanged");
+
+    memset(&f, 0, sizeof(f));
+    f.rec = REC_OTHER;
+    f.t_ns = 123;
+    memcpy(f.raw, REAL_OTHER0, NRF_FRAME_LEN);
+    size_t n = format_frame_json(&f, line, sizeof(line));
+    CHECK(strcmp(line, "{\"type\":\"other\",\"kind\":0,\"t_ns\":123,\"b10\":38,\"raw\":\"9614007e0202000191902600000000001cee2a00\"}") == 0,
+          "other JSON line carries type, kind, byte 10 and raw hex");
+    CHECK(n == strlen(line), "format_frame_json returns the written length");
+
+    f.rec = REC_UNKNOWN;
+    format_frame_json(&f, line, sizeof(line));
+    CHECK(strstr(line, "\"type\":\"unknown\"") != NULL && strstr(line, "\"roll\"") == NULL, "unknown JSON line has no channel fields");
+
+    char tiny[8];
+    format_frame_json(&f, tiny, sizeof(tiny));
+    CHECK(strlen(tiny) < sizeof(tiny), "small buffers are truncated safely");
+}
+
 int main(void) {
     test_duss_rejects_invalid();
     test_duss_decode_and_ring_capture();
     test_nrf_read_decode();
+    test_nrf_classification();
+    test_json_formatting();
     test_stats_seq_gaps_and_jitter();
     test_out_ring_overflow_nonblocking();
     test_proc_lookup_self();

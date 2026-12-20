@@ -46,6 +46,22 @@
 #define NRF_BIT_YAW      65
 #define NRF_BIT_WHEEL    76
 
+/*
+ * A second, non-stick record type shares the 0x96 0x14 envelope and a VALID checksum.
+ * It arrives about once per second in place of one stick sample ("other0"); decoded as
+ * sticks it reads roll~145, throttle/yaw/wheel 0 and a pitch that follows byte 10, which
+ * is what produced the random weapon switch / backwards-left movement.  Signature bytes
+ * (all four must match) come from a raw-dump analysis; byte 10 is its only varying byte.
+ */
+#define NRF_OTHER0_B4    0x02
+#define NRF_OTHER0_B7    0x01
+#define NRF_OTHER0_B16   0x1c
+#define NRF_OTHER0_B17   0xee
+
+/* Stick/roll/pitch/throttle/yaw valid range (364..1684) with a +/-20 margin */
+#define NRF_STICK_MIN    344
+#define NRF_STICK_MAX    1704
+
 typedef enum {
     MODE_DUSS_SEND = 0,
     MODE_NRF_READ  = 1
@@ -56,6 +72,12 @@ static inline uint64_t now_ns(void) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
+
+typedef enum {
+    REC_STICK   = 0,  /* channel values */
+    REC_OTHER   = 1,  /* known non-stick record ("other0") */
+    REC_UNKNOWN = 2   /* checksum-valid frame that is neither */
+} rec_kind_t;
 
 typedef struct {
     uint64_t t_ns;
@@ -68,6 +90,9 @@ typedef struct {
     uint8_t  sw1;
     uint8_t  sw2;
     uint8_t  seq_gap;
+    uint8_t  rec;                 /* rec_kind_t */
+    uint8_t  other_kind;          /* which known non-stick record (0 = other0) */
+    uint8_t  raw[NRF_FRAME_LEN];  /* raw 20-byte frame for REC_OTHER / REC_UNKNOWN */
 } decoded_frame_t;
 
 typedef struct {
@@ -162,6 +187,10 @@ typedef struct {
     uint64_t sum_stop_ns;
     uint64_t max_stop_ns;
 
+    uint64_t other_records;   /* known non-stick records (other0) */
+    uint64_t unknown_records; /* checksum-valid frames that are neither stick nor other0 */
+    uint64_t stick_variants;  /* stick frames whose f[4]/f[7]/f[16]/f[17] differ from the idle signature */
+
     struct anomaly *anom; /* optional spurious-frame watcher (NULL = off) */
 } stats_t;
 
@@ -197,6 +226,12 @@ void parse_duss_rc_datagram(const uint8_t *buf, size_t len,
 void parse_nrf_read_buffer(const uint8_t *buf, size_t len,
                            bool quiet, stats_t *stats,
                            out_ring_t *out_ring, uint64_t t_ns);
+
+rec_kind_t nrf_classify_frame(const uint8_t *frame, uint16_t ch[5]);
+bool       nrf_stick_signature_ok(const uint8_t *frame);
+
+/* out_ring.c: one JSON line (no newline) per record; returns the length written */
+size_t format_frame_json(const decoded_frame_t *f, char *out, size_t cap);
 
 /* ptrace_core.c */
 tid_state_t *tid_table_get_or_add(tid_table_t *tbl, pid_t tid, bool *created);

@@ -5,6 +5,41 @@
 #include <stdlib.h>
 #include <string.h>
 
+size_t format_frame_json(const decoded_frame_t *f, char *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    int n;
+    if (f->rec == REC_STICK) {
+        n = snprintf(out, cap,
+                     "{\"t_ns\":%" PRIu64 ",\"seq\":%u,\"roll\":%u,\"pitch\":%u,"
+                     "\"throttle\":%u,\"yaw\":%u,\"wheel\":%u,\"sw1\":%u,\"sw2\":%u,"
+                     "\"gap\":%u}",
+                     f->t_ns, f->seq, f->roll, f->pitch, f->throttle, f->yaw, f->wheel,
+                     f->sw1, f->sw2, f->seq_gap);
+    } else {
+        static const char hexd[] = "0123456789abcdef";
+        char hex[2 * NRF_FRAME_LEN + 1];
+        for (int i = 0; i < NRF_FRAME_LEN; i++) {
+            hex[2 * i]     = hexd[f->raw[i] >> 4];
+            hex[2 * i + 1] = hexd[f->raw[i] & 0x0f];
+        }
+        hex[2 * NRF_FRAME_LEN] = '\0';
+        if (f->rec == REC_OTHER) {
+            n = snprintf(out, cap,
+                         "{\"type\":\"other\",\"kind\":%u,\"t_ns\":%" PRIu64 ",\"b10\":%u,\"raw\":\"%s\"}",
+                         f->other_kind, f->t_ns, f->raw[10], hex);
+        } else {
+            n = snprintf(out, cap,
+                         "{\"type\":\"unknown\",\"t_ns\":%" PRIu64 ",\"raw\":\"%s\"}",
+                         f->t_ns, hex);
+        }
+    }
+    if (n < 0) {
+        out[0] = '\0';
+        return 0;
+    }
+    return (size_t)n;
+}
+
 static void *out_writer_main(void *arg) {
     out_ring_t *r = (out_ring_t *)arg;
     for (;;) {
@@ -21,11 +56,10 @@ static void *out_writer_main(void *arg) {
         r->tail = (r->tail + 1) % OUT_RING_CAP;
         pthread_mutex_unlock(&r->mtx);
 
-        printf("{\"t_ns\":%" PRIu64 ",\"seq\":%u,\"roll\":%u,\"pitch\":%u,"
-               "\"throttle\":%u,\"yaw\":%u,\"wheel\":%u,\"sw1\":%u,\"sw2\":%u,"
-               "\"gap\":%u}\n",
-               f.t_ns, f.seq, f.roll, f.pitch, f.throttle, f.yaw, f.wheel,
-               f.sw1, f.sw2, f.seq_gap);
+        char line[512];
+        format_frame_json(&f, line, sizeof(line));
+        fputs(line, stdout);
+        fputc('\n', stdout);
         fflush(stdout);
     }
     return NULL;

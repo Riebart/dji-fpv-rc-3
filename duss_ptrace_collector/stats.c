@@ -113,12 +113,14 @@ void stats_print(stats_t *s, uint64_t dropped_out, double expected_hz, bool rese
             "[bench] status=%s msgs=%" PRIu64 " iv_rate=%.2fHz avg_rate=%.2fHz elapsed=%.2fs | "
             "gaps=%" PRIu64 " missed=%" PRIu64 " drop_out=%" PRIu64 " other=%" PRIu64 " | "
             "dt(ms) min=%.3f avg=%.3f p99=%.3f max=%.3f sd=%.3f | "
-            "stop(us) avg=%.1f max=%.1f copy(us) avg=%.1f max=%.1f\n",
+            "stop(us) avg=%.1f max=%.1f copy(us) avg=%.1f max=%.1f | "
+            "rec other0=%" PRIu64 " unknown=%" PRIu64 " stick_variant=%" PRIu64 "\n",
             behind ? "BEHIND" : "OK",
             s->count, iv_hz, total_hz, elapsed_s,
             s->seq_gaps, s->missed_frames, dropped_out, s->non_rc_datagrams,
             min_dt_ms, avg_dt_ms, p99_dt_ms, max_dt_ms, std_dt_ms,
-            avg_stop_us, max_stop_us, avg_copy_us, max_copy_us);
+            avg_stop_us, max_stop_us, avg_copy_us, max_copy_us,
+            s->other_records, s->unknown_records, s->stick_variants);
 
     if (reset_interval) {
         s->interval_count = 0;
