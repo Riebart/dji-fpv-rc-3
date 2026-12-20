@@ -23,6 +23,7 @@ jobs:
             -Iduss_ptrace_collector \
             duss_ptrace_collector/tests/test_duss_tap.c \
             duss_ptrace_collector/duss_decode.c \
+            duss_ptrace_collector/anomaly.c \
             duss_ptrace_collector/stats.c \
             duss_ptrace_collector/out_ring.c \
             duss_ptrace_collector/proc_lookup.c \
@@ -30,6 +31,22 @@ jobs:
             -o build/cov_duss/test_duss_tap
           ./build/cov_duss/test_duss_tap | tee build/cov_duss/results.txt
           (cd build/cov_duss && gcov -b *.gcno | tee gcov.txt)
+
+      - name: Build and run anomaly (spurious-frame) tests with coverage
+        run: |
+          set -euo pipefail
+          mkdir -p build/cov_anom
+          gcc -O0 -g --coverage -Wall -Wextra -Werror \
+            -Iduss_ptrace_collector \
+            duss_ptrace_collector/tests/test_anomaly.c \
+            duss_ptrace_collector/anomaly.c \
+            duss_ptrace_collector/duss_decode.c \
+            duss_ptrace_collector/stats.c \
+            duss_ptrace_collector/out_ring.c \
+            -lm -pthread \
+            -o build/cov_anom/test_anomaly
+          ./build/cov_anom/test_anomaly | tee build/cov_anom/results.txt
+          (cd build/cov_anom && gcov -b *.gcno | tee gcov.txt)
 
       - name: Build and run rc3_input tests with coverage
         run: |
@@ -80,7 +97,7 @@ jobs:
           {
             echo "## Host Test Matrix & Coverage Summary"
             echo ""
-            for d in cov_duss:duss_ptrace_collector cov_rc3:rc3_input; do
+            for d in cov_duss:duss_ptrace_collector cov_anom:anomaly_detector cov_rc3:rc3_input; do
               dir="${d%%:*}"; name="${d##*:}"
               echo "### $name"
               echo '```'

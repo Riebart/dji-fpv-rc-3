@@ -1,4 +1,5 @@
 #include "duss_tap.h"
+#include "anomaly.h"
 
 #include <elf.h>
 #ifndef NT_PRSTATUS
@@ -27,6 +28,7 @@
 #endif
 
 static volatile sig_atomic_t g_stop = 0;
+static anomaly_t g_anom;
 
 static void handle_sig(int sig) {
     (void)sig;
@@ -45,6 +47,10 @@ int main(int argc, char **argv) {
     double expected_hz = 199.0;
     double prune_after_s = 1.0;
     unsigned int duration_s = 10; /* Dead-man's timer (0 = run until signal) */
+    bool anomaly_on = true;
+    unsigned int anomaly_jump = 0;   /* 0 = default (200 counts) */
+    unsigned int anomaly_axes = 0;   /* 0 = default (3 of roll/pitch/wheel) */
+    unsigned int anomaly_settle = 0; /* 0 = default (3 frames) */
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--name") == 0 && i + 1 < argc) proc_name = argv[++i];
@@ -63,13 +69,25 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--report") == 0 && i + 1 < argc) report_interval_s = atof(argv[++i]);
         else if (strcmp(argv[i], "--expected-hz") == 0 && i + 1 < argc) expected_hz = atof(argv[++i]);
         else if (strcmp(argv[i], "--prune-after") == 0 && i + 1 < argc) prune_after_s = atof(argv[++i]);
+        else if (strcmp(argv[i], "--no-anomaly") == 0) anomaly_on = false;
+        else if (strcmp(argv[i], "--anomaly-jump") == 0 && i + 1 < argc) {
+            anomaly_jump = (unsigned int)strtoul(argv[++i], NULL, 10);
+        }
+        else if (strcmp(argv[i], "--anomaly-axes") == 0 && i + 1 < argc) {
+            anomaly_axes = (unsigned int)strtoul(argv[++i], NULL, 10);
+        }
+        else if (strcmp(argv[i], "--anomaly-settle") == 0 && i + 1 < argc) {
+            anomaly_settle = (unsigned int)strtoul(argv[++i], NULL, 10);
+        }
         else if (strcmp(argv[i], "--duration") == 0 && i + 1 < argc) {
             duration_s = (unsigned int)strtoul(argv[++i], NULL, 10);
         } else {
             fprintf(stderr,
                     "Usage: %s [--name <comm>] [--mailbox <@/duss/mb/...>] [--read-nrf] [--nrf-dev <path>] "
                     "[--raw-dump <max_bytes>] [--fd <n>] [--report <sec>] [--expected-hz <hz>] "
-                    "[--prune-after <sec>] [--duration <sec>] [--quiet]\n",
+                    "[--prune-after <sec>] [--duration <sec>] [--quiet] "
+                    "[--no-anomaly] [--anomaly-jump <counts>] [--anomaly-axes <1-3>] "
+                    "[--anomaly-settle <frames>]\n",
                     argv[0]);
             return 2;
         }
@@ -153,6 +171,12 @@ int main(int argc, char **argv) {
     static uint8_t payload_buf[MAX_PAYLOAD_COPY];
     stats_t stats;
     stats_init(&stats);
+
+    anomaly_init(&g_anom, stderr);
+    anomaly_configure(&g_anom, (uint16_t)anomaly_jump, (uint8_t)anomaly_axes, anomaly_settle);
+    g_anom.enabled = anomaly_on && raw_dump_len == 0;
+    stats.anom = g_anom.enabled ? &g_anom : NULL;
+
     uint64_t last_report_ns = stats.start_ns;
     bool pruned = (prune_after_s <= 0.0);
     int syscall_info_supported = -1;
@@ -296,6 +320,7 @@ int main(int argc, char **argv) {
                         raw_ring_try_push(&raw_ring, captured_ts, captured_ret,
                                           payload_buf, (uint32_t)captured_len);
                     } else if (mode == MODE_NRF_READ) {
+                        anomaly_note_read(&g_anom, captured_ret);
                         parse_nrf_read_buffer(payload_buf, captured_len, quiet, &stats,
                                               &out_ring, captured_ts);
                     } else {
@@ -328,6 +353,8 @@ int main(int argc, char **argv) {
     detach_all_threads(&tids);
     uint64_t dropped = (raw_dump_len > 0) ? raw_ring_dropped(&raw_ring) : out_ring_dropped(&out_ring);
     stats_print(&stats, dropped, expected_hz, false);
+    anomaly_flush(&g_anom);
+    anomaly_print_summary(&g_anom);
     out_ring_shutdown(&out_ring);
     raw_ring_shutdown(&raw_ring);
     return 0;
