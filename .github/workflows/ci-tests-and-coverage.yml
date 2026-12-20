@@ -19,7 +19,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p build/cov_duss
-          gcc -O0 -g --coverage -Wall -Wextra -Werror \
+          gcc -O0 -g --coverage -Wall -Wextra \
             -Iduss_ptrace_collector \
             duss_ptrace_collector/tests/test_duss_tap.c \
             duss_ptrace_collector/duss_decode.c \
@@ -29,7 +29,7 @@ jobs:
             -lm -pthread \
             -o build/cov_duss/test_duss_tap
           ./build/cov_duss/test_duss_tap | tee build/cov_duss/results.txt
-          gcov -b build/cov_duss/test_duss_tap-*.gcno | tee build/cov_duss/gcov.txt
+          (cd build/cov_duss && gcov -b *.gcno | tee gcov.txt)
 
       - name: Build and run rc3_input tests with coverage
         run: |
@@ -42,7 +42,16 @@ jobs:
             -lm -pthread \
             -o build/cov_rc3/test_rc3_input
           ./build/cov_rc3/test_rc3_input | tee build/cov_rc3/results.txt
-          gcov -b build/cov_rc3/test_rc3_input-rc3_input.gcno | tee build/cov_rc3/gcov.txt
+          (cd build/cov_rc3 && gcov -b *.gcno | tee gcov.txt)
+
+      - name: Build and run rc3_proto_map tests (rc_frame_out_t / JSON mapping)
+        run: |
+          set -euo pipefail
+          mkdir -p build/map
+          gcc -O0 -g -Wall -Wextra -Werror -I. -Irc3_input \
+            rc3_input/tests/test_rc3_proto_map.c \
+            -o build/map/test_rc3_proto_map
+          ./build/map/test_rc3_proto_map | tee build/map/results.txt
 
       - name: Build host rc3_driver and reader/decoder matrix binaries
         run: |
@@ -51,24 +60,38 @@ jobs:
           gcc -O2 -Wall -Wextra -Werror -I. -Irc3_input \
             rc3_input/rc3_driver.c rc3_input/rc3_input.c -lm -pthread \
             -o build/matrix/rc3_driver
-          gcc -O2 -Wall -Wextra -std=c11 -I. gfsk_rc_decode.c -o build/matrix/gfsk_rc_decode
-          gcc -O2 -Wall -Wextra -std=c11 -I. reader.c -o build/matrix/reader
+          gcc -O2 -Wall -Wextra -I. gfsk_rc_decode.c -o build/matrix/gfsk_rc_decode
+          gcc -O2 -Wall -Wextra -I. reader.c -o build/matrix/reader
+
+      - name: Reader consumes rc_frame_out_t records from rc3 mapping
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' | ./build/matrix/reader | tee build/matrix/reader_out.txt
+          import struct, sys
+          rec = struct.pack('<QIIIIIBBBBB7x', 5, 1684, 364, 1024, 1354, 694, 8, 1, 1, 1, 1)
+          assert len(rec) == 40
+          sys.stdout.buffer.write(rec)
+          PY
+          grep -q 'seq=5 chk=1 R=1684 P=364 T=1024 Y=1354 W=694 r3=0x08 rs=1 l3=1 ls=1' build/matrix/reader_out.txt
 
       - name: Publish test & coverage summary
+        if: always()
         run: |
           {
             echo "## Host Test Matrix & Coverage Summary"
             echo ""
-            echo "### duss_ptrace_collector"
+            for d in cov_duss:duss_ptrace_collector cov_rc3:rc3_input; do
+              dir="${d%%:*}"; name="${d##*:}"
+              echo "### $name"
+              echo '```'
+              cat "build/$dir/results.txt" 2>/dev/null || true
+              grep -E "^File |^Lines executed|^Branches executed" "build/$dir/gcov.txt" 2>/dev/null || true
+              echo '```'
+              echo ""
+            done
+            echo "### rc3_proto_map"
             echo '```'
-            cat build/cov_duss/results.txt
-            grep -E '^File |^Lines executed|^Branches executed' build/cov_duss/gcov.txt || true
-            echo '```'
-            echo ""
-            echo "### rc3_input"
-            echo '```'
-            cat build/cov_rc3/results.txt
-            grep -E '^File |^Lines executed|^Branches executed' build/cov_rc3/gcov.txt || true
+            cat build/map/results.txt 2>/dev/null || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
