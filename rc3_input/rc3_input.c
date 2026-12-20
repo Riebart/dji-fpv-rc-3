@@ -76,7 +76,7 @@ bool rc3_decode_nrf_frame(const uint8_t *buf, size_t len, uint64_t t_ns, rc3_sta
     }
     if (!frame) return false;
 
-    /* Additive checksum: sum(frame[5..19]) & 0xFF == frame[3] */
+    /* Additive checksum: sum(frame[5..19]) & 0xFF == frame[3] (frame[4] excluded) */
     uint8_t sum = 0;
     for (int i = 5; i < NRF_LEN; i++) sum = (uint8_t)(sum + frame[i]);
     if (sum != frame[3]) return false;
@@ -104,10 +104,16 @@ typedef struct {
     bool      capturing;
 } rc3_tid_t;
 
+typedef struct {
+    rc3_tid_t entries[MAX_TIDS];
+    size_t    count;
+} rc3_tid_table_t;
+
 struct rc3_handle {
     char             proc_name[128];
     char             nrf_dev[256];
     double           prune_after_s;
+    bool             auto_retry;
     atomic_bool      stop_req;
     pthread_t        thread;
     bool             started;
@@ -117,9 +123,37 @@ struct rc3_handle {
     uint64_t         last_polled_frame;
 };
 
+static void wake_handler(int sig) { (void)sig; }
+
 #if defined(__aarch64__)
 
-static pid_t find_pid(const char *name) {
+static rc3_tid_t *tid_get_or_add(rc3_tid_table_t *tbl, pid_t tid, bool *created) {
+    if (created) *created = false;
+    rc3_tid_t *free_slot = NULL;
+    for (size_t i = 0; i < tbl->count; i++) {
+        if (tbl->entries[i].tid == tid && tbl->entries[i].attached) return &tbl->entries[i];
+        if (!tbl->entries[i].attached && !free_slot) free_slot = &tbl->entries[i];
+    }
+    rc3_tid_t *s = free_slot;
+    if (!s) {
+        if (tbl->count >= MAX_TIDS) return NULL;
+        s = &tbl->entries[tbl->count++];
+    }
+    memset(s, 0, sizeof(*s));
+    s->tid = tid;
+    if (created) *created = true;
+    return s;
+}
+
+static uint32_t count_attached(const rc3_tid_table_t *tbl) {
+    uint32_t n = 0;
+    for (size_t i = 0; i < tbl->count; i++) {
+        if (tbl->entries[i].attached) n++;
+    }
+    return n;
+}
+
+static pid_t find_pid_by_name(const char *name) {
     DIR *d = opendir("/proc");
     if (!d) return -1;
     struct dirent *ent;
@@ -128,7 +162,8 @@ static pid_t find_pid(const char *name) {
         if (!isdigit((unsigned char)ent->d_name[0])) continue;
         pid_t pid = (pid_t)strtol(ent->d_name, NULL, 10);
         if (pid <= 0) continue;
-        char path[256], comm[128] = {0};
+
+        char path[256], comm[256] = {0};
         snprintf(path, sizeof(path), "/proc/%d/comm", pid);
         FILE *f = fopen(path, "r");
         if (f) {
@@ -138,13 +173,28 @@ static pid_t find_pid(const char *name) {
             }
             fclose(f);
         }
-        if (strcmp(comm, name) == 0) { found = pid; break; }
+        bool match = (strcmp(comm, name) == 0);
+        if (!match) {
+            snprintf(path, sizeof(path), "/proc/%d/cmdline", pid);
+            f = fopen(path, "rb");
+            if (f) {
+                char cmd[512] = {0};
+                size_t n = fread(cmd, 1, sizeof(cmd) - 1, f);
+                fclose(f);
+                if (n > 0) {
+                    const char *base = strrchr(cmd, '/');
+                    base = base ? base + 1 : cmd;
+                    if (strcmp(base, name) == 0 || strcmp(cmd, name) == 0) match = true;
+                }
+            }
+        }
+        if (match) { found = pid; break; }
     }
     closedir(d);
     return found;
 }
 
-static int find_fd(pid_t pid, const char *dev_path) {
+static int find_fd_for_path(pid_t pid, const char *dev_path) {
     char dirp[128];
     snprintf(dirp, sizeof(dirp), "/proc/%d/fd", pid);
     DIR *d = opendir(dirp);
@@ -165,10 +215,44 @@ static int find_fd(pid_t pid, const char *dev_path) {
     return res;
 }
 
-static void detach_tid(rc3_tid_t *t) {
-    if (!t->attached) return;
+static ssize_t read_tracee_mem(pid_t tid, uintptr_t remote_addr, void *dst, size_t len) {
+    if (len == 0 || remote_addr == 0) return 0;
+    struct iovec loc = { dst, len }, rem = { (void *)remote_addr, len };
+    ssize_t n = process_vm_readv(tid, &loc, 1, &rem, 1, 0);
+    if (n >= 0) return n;
+
+    uint8_t *out = (uint8_t *)dst;
+    size_t copied = 0;
+    while (copied < len) {
+        errno = 0;
+        long word = ptrace(PTRACE_PEEKDATA, tid, (void *)(remote_addr + copied), NULL);
+        if (word == -1 && errno != 0) break;
+        size_t chunk = sizeof(word);
+        if (copied + chunk > len) chunk = len - copied;
+        memcpy(out + copied, &word, chunk);
+        copied += chunk;
+    }
+    return (ssize_t)copied;
+}
+
+static int query_syscall_direction(pid_t tid) {
+#ifdef PTRACE_GET_SYSCALL_INFO
+    struct ptrace_syscall_info info;
+    memset(&info, 0, sizeof(info));
+    if (ptrace(PTRACE_GET_SYSCALL_INFO, tid, sizeof(info), &info) >= 0) {
+        if (info.op == PTRACE_SYSCALL_INFO_ENTRY) return 1;
+        if (info.op == PTRACE_SYSCALL_INFO_EXIT) return 0;
+    }
+#else
+    (void)tid;
+#endif
+    return -1;
+}
+
+static bool detach_tid(rc3_tid_t *t) {
+    if (!t->attached) return true;
     for (int r = 0; r < 3; r++) {
-        if (ptrace(PTRACE_INTERRUPT, t->tid, 0, 0) < 0 && errno == ESRCH) { t->attached = false; return; }
+        if (ptrace(PTRACE_INTERRUPT, t->tid, 0, 0) < 0 && errno == ESRCH) { t->attached = false; return true; }
         int st = 0;
         pid_t w = 0;
         struct timespec req = { .tv_sec = 0, .tv_nsec = 2 * 1000 * 1000 };
@@ -177,153 +261,185 @@ static void detach_tid(rc3_tid_t *t) {
             if (w != 0) break;
             nanosleep(&req, NULL);
         }
-        if (w < 0 && errno == ECHILD) { t->attached = false; return; }
+        if (w < 0 && errno == ECHILD) { t->attached = false; return true; }
         if (w == t->tid) {
-            if (WIFEXITED(st) || WIFSIGNALED(st)) { t->attached = false; return; }
+            if (WIFEXITED(st) || WIFSIGNALED(st)) { t->attached = false; return true; }
             int sig = 0;
             if (WIFSTOPPED(st)) {
                 int s = WSTOPSIG(st), ev = (st >> 16) & 0xffff;
                 if (ev == 0 && !(s & 0x80) && s != SIGTRAP) sig = s;
             }
-            if (ptrace(PTRACE_DETACH, t->tid, 0, sig) == 0 || errno == ESRCH) { t->attached = false; return; }
+            if (ptrace(PTRACE_DETACH, t->tid, 0, sig) == 0 || errno == ESRCH) { t->attached = false; return true; }
         }
     }
-    ptrace(PTRACE_DETACH, t->tid, 0, 0);
-    t->attached = false;
+    if (ptrace(PTRACE_DETACH, t->tid, 0, 0) == 0 || errno == ESRCH) { t->attached = false; return true; }
+    return false;
+}
+
+static void seed_threads(pid_t pid, rc3_tid_table_t *tbl) {
+    char tdir[128];
+    snprintf(tdir, sizeof(tdir), "/proc/%d/task", pid);
+    DIR *d = opendir(tdir);
+    if (!d) return;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (!isdigit((unsigned char)ent->d_name[0])) continue;
+        pid_t tid = (pid_t)strtol(ent->d_name, NULL, 10);
+        if (tid <= 0) continue;
+        bool created = false;
+        rc3_tid_t *st = tid_get_or_add(tbl, tid, &created);
+        if (!st || st->attached) continue;
+        if (ptrace(PTRACE_SEIZE, tid, 0, PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACECLONE) == 0) {
+            st->attached = true;
+            ptrace(PTRACE_INTERRUPT, tid, 0, 0);
+        }
+    }
+    closedir(d);
 }
 
 static void *rc3_worker(void *arg) {
     rc3_handle_t *h = (rc3_handle_t *)arg;
-    pid_t pid = find_pid(h->proc_name);
-    if (pid <= 0) return NULL;
-    int target_fd = find_fd(pid, h->nrf_dev);
-    if (target_fd < 0) return NULL;
-
-    rc3_tid_t tids[MAX_TIDS];
-    size_t n_tids = 0;
-    memset(tids, 0, sizeof(tids));
-
-    char tdir[128];
-    snprintf(tdir, sizeof(tdir), "/proc/%d/task", pid);
-    DIR *d = opendir(tdir);
-    if (d) {
-        struct dirent *ent;
-        while ((ent = readdir(d)) != NULL && n_tids < MAX_TIDS) {
-            if (!isdigit((unsigned char)ent->d_name[0])) continue;
-            pid_t tid = (pid_t)strtol(ent->d_name, NULL, 10);
-            if (tid > 0 && ptrace(PTRACE_SEIZE, tid, 0, PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACECLONE) == 0) {
-                tids[n_tids].tid = tid;
-                tids[n_tids].attached = true;
-                n_tids++;
-                ptrace(PTRACE_INTERRUPT, tid, 0, 0);
-            }
-        }
-        closedir(d);
-    }
-    if (n_tids == 0) return NULL;
-
-    uint64_t start_ns = mono_ns();
-    bool pruned = (h->prune_after_s <= 0.0);
-    uint8_t buf[NRF_COPY_LEN];
 
     while (!atomic_load(&h->stop_req)) {
-        int status = 0;
-        pid_t w = waitpid(-1, &status, __WALL | WNOHANG);
-        if (w == 0) {
-            struct timespec slp = { .tv_sec = 0, .tv_nsec = 500 * 1000 }; /* 0.5ms */
+        pid_t pid = find_pid_by_name(h->proc_name);
+        int target_fd = (pid > 0) ? find_fd_for_path(pid, h->nrf_dev) : -1;
+        if (pid <= 0 || target_fd < 0) {
+            if (!h->auto_retry) break;
+            struct timespec slp = { .tv_sec = 0, .tv_nsec = 250 * 1000 * 1000 };
             nanosleep(&slp, NULL);
             continue;
         }
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
 
-        rc3_tid_t *st = NULL;
-        for (size_t i = 0; i < n_tids; i++) {
-            if (tids[i].tid == w && tids[i].attached) { st = &tids[i]; break; }
-        }
-        if (!st && n_tids < MAX_TIDS) {
-            st = &tids[n_tids++];
-            memset(st, 0, sizeof(*st));
-            st->tid = w;
-            st->attached = true;
-        }
-
-        if (WIFEXITED(status) || WIFSIGNALED(status)) {
-            if (st) st->attached = false;
-            if (w == pid) break;
+        rc3_tid_table_t tids;
+        memset(&tids, 0, sizeof(tids));
+        seed_threads(pid, &tids);
+        if (count_attached(&tids) == 0) {
+            if (!h->auto_retry) break;
+            struct timespec slp = { .tv_sec = 0, .tv_nsec = 250 * 1000 * 1000 };
+            nanosleep(&slp, NULL);
             continue;
         }
 
-        if (WIFSTOPPED(status)) {
-            int sig = WSTOPSIG(status);
-            int ev = (status >> 16) & 0xffff;
-            size_t got = 0;
-            uint64_t t_now = mono_ns();
+        uint64_t start_ns = mono_ns();
+        bool pruned = (h->prune_after_s <= 0.0);
+        int syscall_info_supported = -1;
+        uint8_t buf[NRF_COPY_LEN];
 
-            if ((sig & 0x80) && st) {
-                struct user_regs_struct regs;
-                struct iovec io = { .iov_base = &regs, .iov_len = sizeof(regs) };
-                if (ptrace(PTRACE_GETREGSET, w, (void *)NT_PRSTATUS, &io) == 0) {
-                    if (!st->in_syscall) {
-                        st->capturing = false;
-                        if ((uint64_t)regs.regs[8] == __NR_read && (int)regs.regs[0] == target_fd) {
-                            st->saw_fd = true;
-                            st->capturing = true;
-                            st->buf_ptr = (uintptr_t)regs.regs[1];
-                            st->len = (size_t)regs.regs[2];
+        while (!atomic_load(&h->stop_req)) {
+            int status = 0;
+            /* Blocking waitpid: zero artificial latency; woken via SIGUSR1 on rc3_stop() */
+            pid_t w = waitpid(-1, &status, __WALL);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+
+            uint64_t t_stop = mono_ns();
+            bool created = false;
+            rc3_tid_t *st = tid_get_or_add(&tids, w, &created);
+            if (st && created) { st->attached = true; st->in_syscall = false; }
+
+            if (WIFEXITED(status) || WIFSIGNALED(status)) {
+                if (st) st->attached = false;
+                if (w == pid) break;
+                continue;
+            }
+
+            if (WIFSTOPPED(status)) {
+                int sig = WSTOPSIG(status);
+                int ev = (status >> 16) & 0xffff;
+                size_t got = 0;
+
+                if ((sig & 0x80) && st) {
+                    struct user_regs_struct regs;
+                    struct iovec io = { .iov_base = &regs, .iov_len = sizeof(regs) };
+                    if (ptrace(PTRACE_GETREGSET, w, (void *)NT_PRSTATUS, &io) == 0) {
+                        bool is_entry;
+                        if (syscall_info_supported != 0) {
+                            int dir = query_syscall_direction(w);
+                            if (dir >= 0) { syscall_info_supported = 1; is_entry = (dir == 1); }
+                            else          { syscall_info_supported = 0; is_entry = !st->in_syscall; }
+                        } else {
+                            is_entry = !st->in_syscall;
                         }
-                        st->in_syscall = true;
-                    } else {
-                        int64_t ret = (int64_t)regs.regs[0];
-                        if (st->capturing && ret > 0) {
-                            size_t want = (size_t)ret;
-                            if (want > NRF_COPY_LEN) want = NRF_COPY_LEN;
-                            if (want > st->len) want = st->len;
-                            struct iovec loc = { buf, want }, rem = { (void *)st->buf_ptr, want };
-                            ssize_t n = process_vm_readv(w, &loc, 1, &rem, 1, 0);
-                            if (n > 0) got = (size_t)n;
+
+                        if (is_entry) {
+                            st->capturing = false;
+                            if ((uint64_t)regs.regs[8] == __NR_read && (int)regs.regs[0] == target_fd) {
+                                st->saw_fd = true;
+                                st->capturing = true;
+                                st->buf_ptr = (uintptr_t)regs.regs[1];
+                                st->len = (size_t)regs.regs[2];
+                            }
+                            st->in_syscall = true;
+                        } else {
+                            int64_t ret = (int64_t)regs.regs[0];
+                            if (st->capturing && ret > 0) {
+                                size_t want = (size_t)ret;
+                                if (want > NRF_COPY_LEN) want = NRF_COPY_LEN;
+                                if (want > st->len) want = st->len;
+                                ssize_t n = read_tracee_mem(w, st->buf_ptr, buf, want);
+                                if (n > 0) got = (size_t)n;
+                            }
+                            st->capturing = false;
+                            st->in_syscall = false;
                         }
+                    } else if (syscall_info_supported == 0) {
+                        st->in_syscall = !st->in_syscall;
                         st->capturing = false;
-                        st->in_syscall = false;
                     }
-                } else {
-                    st->in_syscall = !st->in_syscall;
-                    st->capturing = false;
-                }
-                ptrace(PTRACE_SYSCALL, w, 0, 0);
 
-                if (got > 0) {
-                    rc3_state_t dec;
-                    memset(&dec, 0, sizeof(dec));
-                    if (rc3_decode_nrf_frame(buf, got, t_now, &dec)) {
+                    /* Resume tracee BEFORE decoding/locking */
+                    ptrace(PTRACE_SYSCALL, w, 0, 0);
+                    uint64_t stop_ns = mono_ns() - t_stop;
+
+                    if (got > 0) {
+                        rc3_state_t dec;
+                        memset(&dec, 0, sizeof(dec));
+                        bool ok = rc3_decode_nrf_frame(buf, got, t_stop, &dec);
                         pthread_mutex_lock(&h->state_mtx);
-                        dec.frame_count = h->latest.frame_count + 1;
-                        h->latest = dec;
+                        h->latest.last_stop_ns = stop_ns;
+                        if (stop_ns > h->latest.max_stop_ns) h->latest.max_stop_ns = stop_ns;
+                        h->latest.attached_tids = count_attached(&tids);
+                        if (ok) {
+                            dec.frame_count   = h->latest.frame_count + 1;
+                            dec.bad_frames    = h->latest.bad_frames;
+                            dec.last_stop_ns  = h->latest.last_stop_ns;
+                            dec.max_stop_ns   = h->latest.max_stop_ns;
+                            dec.attached_tids = h->latest.attached_tids;
+                            h->latest = dec;
+                        } else {
+                            h->latest.bad_frames++;
+                        }
                         pthread_mutex_unlock(&h->state_mtx);
                     }
+                } else if (ev == PTRACE_EVENT_CLONE || ev == PTRACE_EVENT_STOP) {
+                    ptrace(PTRACE_SYSCALL, w, 0, 0);
+                } else {
+                    ptrace(PTRACE_SYSCALL, w, 0, (sig == SIGTRAP) ? 0 : sig);
                 }
-            } else if (ev == PTRACE_EVENT_CLONE || ev == PTRACE_EVENT_STOP) {
-                ptrace(PTRACE_SYSCALL, w, 0, 0);
-            } else {
-                ptrace(PTRACE_SYSCALL, w, 0, (sig == SIGTRAP) ? 0 : sig);
+            }
+
+            if (!pruned && (double)(mono_ns() - start_ns) / 1e9 >= h->prune_after_s) {
+                bool any_sender = false;
+                for (size_t i = 0; i < tids.count; i++) {
+                    if (tids.entries[i].attached && tids.entries[i].saw_fd) any_sender = true;
+                }
+                if (any_sender) {
+                    for (size_t i = 0; i < tids.count; i++) {
+                        if (tids.entries[i].attached && !tids.entries[i].saw_fd) {
+                            detach_tid(&tids.entries[i]);
+                        }
+                    }
+                    pruned = true;
+                }
             }
         }
 
-        if (!pruned && (double)(mono_ns() - start_ns) / 1e9 >= h->prune_after_s) {
-            bool any_sender = false;
-            for (size_t i = 0; i < n_tids; i++) if (tids[i].attached && tids[i].saw_fd) any_sender = true;
-            if (any_sender) {
-                for (size_t i = 0; i < n_tids; i++) {
-                    if (tids[i].attached && !tids[i].saw_fd) detach_tid(&tids[i]);
-                }
-                pruned = true;
-            }
-        }
+        for (size_t i = 0; i < tids.count; i++) detach_tid(&tids.entries[i]);
+        if (!h->auto_retry) break;
     }
 
-    for (size_t i = 0; i < n_tids; i++) detach_tid(&tids[i]);
     return NULL;
 }
 
@@ -339,8 +455,16 @@ rc3_handle_t *rc3_start(const rc3_config_t *cfg) {
     snprintf(h->nrf_dev, sizeof(h->nrf_dev), "%s",
              (cfg && cfg->nrf_dev_path) ? cfg->nrf_dev_path : "/dev/slave_nrf52810_rx");
     h->prune_after_s = (cfg && cfg->prune_after_s >= 0.0) ? cfg->prune_after_s : 1.0;
+    h->auto_retry = cfg ? cfg->auto_retry : true;
     atomic_init(&h->stop_req, false);
     pthread_mutex_init(&h->state_mtx, NULL);
+
+    /* Install non-SA_RESTART SIGUSR1 handler so rc3_stop() wakes blocking waitpid() */
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = wake_handler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGUSR1, &sa, NULL);
 
     if (pthread_create(&h->thread, NULL, rc3_worker, h) != 0) {
         pthread_mutex_destroy(&h->state_mtx);
@@ -365,6 +489,7 @@ void rc3_stop(rc3_handle_t *h) {
     if (!h) return;
     if (h->started) {
         atomic_store(&h->stop_req, true);
+        pthread_kill(h->thread, SIGUSR1);
         pthread_join(h->thread, NULL);
         h->started = false;
     }
