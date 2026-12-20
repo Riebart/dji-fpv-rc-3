@@ -3,6 +3,7 @@
 #include "rc3_proto_map.h"
 
 #include <errno.h>
+#include <stdio.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -73,6 +74,12 @@ int main(int argc, char **argv) {
             nanosleep(&slp, NULL);
         }
     }
+
+    /* Non-channel records are counted, never written to the channel stream */
+    rc3_poll(h, &st);
+    fprintf(stderr, "rc3_driver: frames=%llu bad=%llu other0=%llu unknown=%llu\n",
+            (unsigned long long)st.frame_count, (unsigned long long)st.bad_frames,
+            (unsigned long long)st.other_frames, (unsigned long long)st.unknown_frames);
 
     rc3_stop(h);
     return rc;

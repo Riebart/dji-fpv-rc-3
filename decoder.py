@@ -16,6 +16,19 @@ def bits_lsb(buf: bytes, start: int, width: int) -> int:
     return val
 
 
+def is_other0(frame: bytes) -> bool:
+    """Non-channel record sharing the 0x96 0x14 envelope (about once per second).
+
+    Same signature as rc3_input/rc3_nrf_frame.h: it must never be reported as channel data.
+    """
+    return (
+        frame[4] == 0x02
+        and frame[7] == 0x01
+        and frame[16] == 0x1C
+        and frame[17] == 0xEE
+    )
+
+
 def decode_rc_frame(frame: bytes, slot_idx: int, source: str) -> dict:
     checksum_calc = sum(frame[4:]) & 0xFF
     checksum_ok = checksum_calc == frame[3]
@@ -44,6 +57,7 @@ def decode_file(path: str, strict_chk: bool = False, emit_bad_chk: bool = False)
     with open(path, "rb") as f:
         data = f.read()
 
+    skipped_other0 = 0
     total_slots = len(data) // SLOT_SIZE
     for slot_idx in range(total_slots):
         slot = data[slot_idx * SLOT_SIZE : (slot_idx + 1) * SLOT_SIZE]
@@ -51,6 +65,10 @@ def decode_file(path: str, strict_chk: bool = False, emit_bad_chk: bool = False)
             continue
         frame = slot[FRAME_OFFSET : FRAME_OFFSET + FRAME_LEN]
         if len(frame) != FRAME_LEN or frame[0] != 0x96 or frame[1] != FRAME_LEN:
+            continue
+
+        if is_other0(frame):
+            skipped_other0 += 1
             continue
 
         record = decode_rc_frame(frame, slot_idx, path)
@@ -61,6 +79,9 @@ def decode_file(path: str, strict_chk: bool = False, emit_bad_chk: bool = False)
                 record["dropped_reason"] = "chk_mismatch"
 
         sys.stdout.write(json.dumps(record, separators=(",", ":")) + "\n")
+
+    if skipped_other0:
+        sys.stderr.write(f"decoder.py: skipped {skipped_other0} non-channel other0 record(s) in {path}\n")
 
 
 def main():

@@ -46,19 +46,8 @@ static uint64_t mono_ns(void) {
 }
 #endif
 
-static uint16_t extract_u11_lsb(const uint8_t *p, size_t len, int bitstart) {
-    uint16_t v = 0;
-    for (int i = 0; i < 11; i++) {
-        int bp = bitstart + i;
-        size_t b = (size_t)(bp / 8);
-        int bit = bp % 8;
-        if (b < len) v |= (uint16_t)(((p[b] >> bit) & 1u) << i);
-    }
-    return v;
-}
-
-bool rc3_decode_nrf_frame(const uint8_t *buf, size_t len, uint64_t t_ns, rc3_state_t *out) {
-    if (!buf || !out || len < NRF_LEN) return false;
+rc3_rec_t rc3_decode_nrf_record(const uint8_t *buf, size_t len, uint64_t t_ns, rc3_state_t *out) {
+    if (!buf || !out || len < NRF_LEN) return RC3_REC_NONE;
 
     const uint8_t *frame = NULL;
     if (buf[0] == NRF_SOF && buf[1] == NRF_LEN) {
@@ -74,24 +63,56 @@ bool rc3_decode_nrf_frame(const uint8_t *buf, size_t len, uint64_t t_ns, rc3_sta
             }
         }
     }
-    if (!frame) return false;
+    if (!frame) return RC3_REC_NONE;
 
     /* Additive checksum: sum(frame[5..19]) & 0xFF == frame[3] (frame[4] excluded) */
-    uint8_t sum = 0;
-    for (int i = 5; i < NRF_LEN; i++) sum = (uint8_t)(sum + frame[i]);
-    if (sum != frame[3]) return false;
+    if (!rc3_nrf_checksum_ok(frame)) return RC3_REC_NONE;
 
-    const uint8_t *payload = frame + 4;
+    /* A second record type shares the envelope and a valid checksum: never decode it as sticks */
+    uint16_t ch[5];
+    rc3_rec_t rec = rc3_nrf_classify(frame, ch);
+    if (rec != RC3_REC_STICK) return rec;
+
     out->t_ns      = t_ns;
-    out->roll      = extract_u11_lsb(payload, 16, 32);
-    out->pitch     = extract_u11_lsb(payload, 16, 43);
-    out->throttle  = extract_u11_lsb(payload, 16, 54);
-    out->yaw       = extract_u11_lsb(payload, 16, 65);
-    out->wheel     = extract_u11_lsb(payload, 16, 76);
+    out->roll      = ch[0];
+    out->pitch     = ch[1];
+    out->throttle  = ch[2];
+    out->yaw       = ch[3];
+    out->wheel     = ch[4];
     out->sw2       = frame[18];
     out->sw1       = frame[19];
     out->connected = true;
-    return true;
+    return RC3_REC_STICK;
+}
+
+bool rc3_decode_nrf_frame(const uint8_t *buf, size_t len, uint64_t t_ns, rc3_state_t *out) {
+    return rc3_decode_nrf_record(buf, len, t_ns, out) == RC3_REC_STICK;
+}
+
+void rc3_state_apply(rc3_state_t *latest, rc3_rec_t rec, const rc3_state_t *dec) {
+    switch (rec) {
+    case RC3_REC_STICK: {
+        rc3_state_t n = *dec;
+        n.frame_count    = latest->frame_count + 1;
+        n.bad_frames     = latest->bad_frames;
+        n.other_frames   = latest->other_frames;
+        n.unknown_frames = latest->unknown_frames;
+        n.last_stop_ns   = latest->last_stop_ns;
+        n.max_stop_ns    = latest->max_stop_ns;
+        n.attached_tids  = latest->attached_tids;
+        *latest = n;
+        break;
+    }
+    case RC3_REC_OTHER:
+        latest->other_frames++;
+        break;
+    case RC3_REC_UNKNOWN:
+        latest->unknown_frames++;
+        break;
+    default:
+        latest->bad_frames++;
+        break;
+    }
 }
 
 typedef struct {
@@ -396,21 +417,13 @@ static void *rc3_worker(void *arg) {
                     if (got > 0) {
                         rc3_state_t dec;
                         memset(&dec, 0, sizeof(dec));
-                        bool ok = rc3_decode_nrf_frame(buf, got, t_stop, &dec);
+                        rc3_rec_t rec = rc3_decode_nrf_record(buf, got, t_stop, &dec);
                         pthread_mutex_lock(&h->state_mtx);
                         h->latest.last_stop_ns = stop_ns;
                         if (stop_ns > h->latest.max_stop_ns) h->latest.max_stop_ns = stop_ns;
                         h->latest.attached_tids = count_attached(&tids);
-                        if (ok) {
-                            dec.frame_count   = h->latest.frame_count + 1;
-                            dec.bad_frames    = h->latest.bad_frames;
-                            dec.last_stop_ns  = h->latest.last_stop_ns;
-                            dec.max_stop_ns   = h->latest.max_stop_ns;
-                            dec.attached_tids = h->latest.attached_tids;
-                            h->latest = dec;
-                        } else {
-                            h->latest.bad_frames++;
-                        }
+                        /* Only stick records change channel state; other records just count */
+                        rc3_state_apply(&h->latest, rec, &dec);
                         pthread_mutex_unlock(&h->state_mtx);
                     }
                 } else if (ev == PTRACE_EVENT_CLONE || ev == PTRACE_EVENT_STOP) {

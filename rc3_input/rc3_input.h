@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "rc3_nrf_frame.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -17,6 +19,8 @@ typedef struct {
     uint64_t t_ns;        /* CLOCK_MONOTONIC timestamp of frame */
     uint64_t frame_count; /* Monotonic decoded frame counter */
     uint64_t bad_frames;  /* Rejected / bad-checksum frames */
+    uint64_t other_frames;   /* Non-channel "other0" records, never reported as channel data */
+    uint64_t unknown_frames; /* Checksum-valid frames that are neither stick nor other0 */
     uint64_t last_stop_ns;/* Last ptrace stop duration (ns) */
     uint64_t max_stop_ns; /* Worst-case ptrace stop duration (ns) */
     uint32_t attached_tids;
@@ -53,8 +57,18 @@ static inline float rc3_norm_unit(uint16_t raw) {
     return v;
 }
 
-/* Pure decoder for a 0x96 0x14 frame buffer (offset 0 or +0x20). Host-testable. */
+/* Pure decoder for a 0x96 0x14 frame buffer (offset 0 or +0x20). Host-testable.
+ * Returns true ONLY for a stick (channel) record, in which case *out holds the channels.
+ * Non-channel records (other0, unknown) and bad frames return false and leave *out untouched. */
 bool rc3_decode_nrf_frame(const uint8_t *buf, size_t len, uint64_t t_ns, rc3_state_t *out);
+
+/* Same as above but reports what the frame was; *out is written only for RC3_REC_STICK. */
+rc3_rec_t rc3_decode_nrf_record(const uint8_t *buf, size_t len, uint64_t t_ns, rc3_state_t *out);
+
+/* Fold one decoded record into the shared state.  Only RC3_REC_STICK touches channel values,
+ * frame_count and t_ns; every other record only bumps its counter, so rc3_poll() consumers never
+ * see non-channel data and keep the last good stick values.  Exposed for host tests. */
+void rc3_state_apply(rc3_state_t *latest, rc3_rec_t rec, const rc3_state_t *dec);
 
 /* Start background blocking-waitpid ptrace reader thread (aarch64 Linux/Android). */
 rc3_handle_t *rc3_start(const rc3_config_t *cfg);
