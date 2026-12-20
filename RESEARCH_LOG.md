@@ -248,3 +248,176 @@ Runs on every push and PR: `duss_ptrace_collector` unit tests with `gcov`, `rc3_
 ### Process notes
 - Repository reads through the connector can return an older ref; pass an explicit commit `sha` when checking recently pushed files.
 - Write approvals are bound to exact arguments, so the approved file set must match the intended change.
+
+non-channel other0 record in the NRF stream
+Paste these sections into RESEARCH_LOG.md (they follow the existing heading style). Everything below is either (a) measured, with the capture it came from named, (b) implemented, with the file/function/test that proves it, or (c) explicitly marked unverified. Commit hashes refer to Riebart/dji-fpv-rc-3 main.
+
+The Doom input-jump bug: a second record type shares the 0x96 0x14 envelope
+Symptom
+While playing Doom through rc3_input, the input intermittently jumped: random weapon switches and brief backwards/left movement, roughly once per second. The watcher built for this (commits 3ed4f07, 0e2001b, bc221a5, CLI flags --anomaly* in duss_ptrace_collector/main.c, logic in anomaly.c/.h, tests in tests/test_anomaly.c) flags frames where roll, pitch and wheel jump together and prints checksum, invariant-byte and reject context.
+
+Root cause (confirmed)
+About once per second the NRF read buffer contains a checksum-valid 0x96 0x14 frame that is not a stick sample. Decoding it with the stick bit layout gives roll = 145, throttle/yaw/wheel = 0 and a pitch that depends on byte 10. Because the checksum rule sum(f[5..19]) & 0xFF == f[3] accepts it, checksum validation cannot reject it, so every decoder that only checked SOF + checksum delivered it as channel data. The record takes the place of exactly one stick sample, so the stream looks like ~199 Hz with a 10 ms gap and one garbage sample.
+
+Evidence chain
+6.37 s capture (first observation, idle sticks): seven checksum-valid anomalous records, exactly every 200 reads (about 1 Hz) amid ~199 Hz reads. Common signature f[4]=02, f[7]=01, f[16]=1c, f[17]=ee; normal idle frames had f[4]=00, f[7]=00, f[16]=0c, f[17]=00.
+
+120 s capture with sticks, wheel, switches and buttons moving the whole time (./duss_ptrace_tap --read-nrf --raw-dump 1031 --duration 120, analysed with rc3_raw_analyze.py; outputs report.md, spec.json, other_frames.csv, nosof_reads.csv, stored locally in dev/analysis_120s/). Re-run: python3 rc3_raw_analyze.py nrf.raw --out-dir analysis/. Raw dump record format: u64 t_ns | u32 ret_len | u32 copy_len | data. The analyzer script itself is not in the repo unless it has been committed separately; check before relying on it.
+
+Measurements from the 120 s capture
+Quantity	Value
+Raw reads	23,976 over 119.99 s (199.8 reads/s), every read() returned 1031 bytes
+Reads with an accepted frame (SOF + sum(f[5..19]))	23,727
+Accepted frame offset in the buffer	0x20 in all 23,727 (see discrepancy note below)
+Bad-checksum reads	0
+No-SOF reads	249 (231 entirely zero; the other 18 have a zero first 32 bytes and data later in the buffer, no 96 14)
+Reads with extra valid frames elsewhere in the buffer	0
+Stick records	23,609 (196.8/s)
+other0 records	118 (0.983/s), period mean 1.0115 s (min 1.0008, max 1.0610), 201 reads (min 200, max 212)
+Unknown record types	0
+Accepted-frame spacing	median 5.005 ms, p99 5.607 ms, max 23.1 ms; 161 spacings above 1.8x the median
+other0 effect on stick spacing	previous-to-next stick gap median 10.01 ms (replaces one sample)
+Unique stick samples	95.4% of consecutive stick frames differ in channel bytes (187.7 unique/s)
+Stick record layout (verified in this capture)
+96 14 00 [chk] [f4] 02 00 00 | channels f[8..14] | 00 0c 00 [f18] [f19]
+
+f[0..2] const 96 14 00; f[3] checksum; f[5]=02, f[6]=00, f[7]=00, f[15]=00, f[16]=0c, f[17]=00 constant.
+
+f[4] takes values 0..5: {0:125, 1:3495, 2:10753, 3:7950, 4:1261, 5:25}. It is not covered by the checksum. Meaning unknown. It is not "0 idle / 1 moving" (an earlier guess); do not use it to separate record types, because the value 2 also appears on other0.
+
+Channels, 11-bit LSB-first at payload (frame[4..19]) bit offsets roll 32, pitch 43, throttle 54, yaw 65, wheel 76. Observed ranges: all five channels 364..1684, none outside 344..1704 (means: roll 1084, pitch 1035, throttle 873, yaw 1048, wheel 1067).
+
+f[18] values {00:9, 04:23, 08:14, 0c:23563}; f[19] takes 11 distinct values 0x00..0x28. These were not re-mapped to individual switches in this capture (the earlier switch mapping in section 4 stands).
+
+other0 record layout (verified)
+96 14 00 [chk] 02 02 00 01 91 90 [b10] 00 00 00 00 00 1c ee 2a 00
+
+Constant bytes: f[4]=02, f[5]=02, f[6]=00, f[7]=01, f[8]=91, f[9]=90, f[11..15]=00, f[16]=1c, f[17]=ee, f[18]=2a, f[19]=00.
+
+Only f[10] varies: 57 distinct values in 1..63, bit mask 0x3f (6 bits).
+
+f[10] is not a counter. Deltas are irregular (+43, -70, 0 four times; sd 27.5), looks measurement-like. First values: 18, 62, 43, 23, 3, 47, 27, 8, 52, 32, 12, 57, 37, 17, 27, 7. An earlier hypothesis (6-bit counter stepping about -20) came from a 10 s capture and is refuted by the 120 s data. Meaning unknown.
+
+Checksum: valid under sum(f[5..19]) for 118/118; valid under sum(f[4..19]) for 0/118 (because f[4]=2).
+
+Decoded as sticks: 0/118 land in 344..1704. First one: roll 145 (= f[8] | (f[9]&7)<<8), pitch 594, throttle 0, yaw 0, wheel 0.
+
+Separating bytes: f[7], f[16] and f[17] each separate stick from other0 on their own (stick 00, 0c, 00; other0 01, 1c, ee). f[4] does not.
+
+Unrelated: ASCII trailers (sync time ..., poll:# io:# ..., upgrade:>spi:#...) appear in 38/23,609 stick reads and 1/118 other0 reads. No correlation with other0.
+
+Rule comparison on the 120 s capture (from spec.json)
+Rule	Stick kept	Stick lost	other0 wrongly kept	other0 rejected
+checksum only	23,609	0	118	0
+all 5 axes in 344..1704	23,609	0	0	118
+exact signature (bytes 0,1,2,4,5,6,7,15,16,17, all stick variants)	23,609	0	0	118
+byte 7 alone in stick set	23,609	0	0	118
+Discrepancies and caveats to keep in mind
+Frame offset: the earlier log entry (live tap, 5 s) says the frame sits at offset 0 of the traced read() buffer; the 120 s raw dump shows offset 0x20 for all 23,727 accepted frames. The reason is unexplained (different run state or build?). All decoders try offset 0, then 0x20, then scan for 96 14, so both work. A future agent should re-check which one a given capture shows before assuming.
+
+Only two record types were seen in about 2 minutes of use. That does not prove none exist (for example during link loss, binding, or other controller modes). The unknown-record path exists so such frames are counted and logged rather than decoded.
+
+Gaps: the 161 spacings above 1.8x median (up to 23 ms) are not caused by other0 (that gap is 10 ms). Runs of consecutive all-zero reads in nosof_reads.csv (for example records 3210-3212) are consistent with them, but the link was not proven.
+
+Idle vs active: the 10 s capture had f[4]=0; the 120 s capture is the only one with active controls.
+
+Switch and button coverage in the 120 s capture was not audited control by control.
+
+Implementation: classification rules and where they live
+Rules (all implementations must agree)
+Locate the frame: offset 0, then 0x20, then scan for 96 14. No frame -> reject (counted as no-SOF).
+
+Checksum: sum(f[5..19]) & 0xFF == f[3]. Failure -> reject (counted as bad checksum).
+
+If f[4]==0x02 && f[7]==0x01 && f[16]==0x1c && f[17]==0xee -> other0. Never decoded as channels, never given to consumers of channel data, never fed to the anomaly watcher.
+
+Else if any of roll, pitch, throttle, yaw, wheel is outside 344..1704 -> unknown: same treatment as other0.
+
+Else -> stick. Deliver channels and switch bytes (f[18], f[19]).
+
+Consumers hold the last stick values when a non-stick or rejected record arrives (never treat it as a zero/centre sample).
+
+Constants: other0 signature bytes 0x02, 0x01, 0x1c, 0xee; range margin = valid 364..1684 plus/minus 20.
+
+Where each rule is implemented
+Component	File / symbol	Behaviour
+Collector classifier	duss_ptrace_collector/duss_decode.c: nrf_classify_frame(); constants NRF_OTHER0_B4/B7/B16/B17, NRF_STICK_MIN/MAX, NRF_STICK_B4_MAX in duss_tap.h	Rules 3-5, all five axes range-checked (wheel added in dcb2d3c)
+Collector flow	parse_nrf_read_buffer()	Rules 1-2, then classify. Stick: counts, feeds anomaly watcher, emits stick JSON line. Other0/unknown: counted (stats.other_records, stats.unknown_records), not given to the watcher, emitted as a separate record
+Stick-signature counter	nrf_stick_signature_ok(); stats.stick_variants	Counter only: f[4]<=5, f[5]=02, f[6]=00, f[7]=00, f[15]=00, f[16]=0c, f[17]=00. A stick frame that fails it is still delivered but counted (stick_variant in the bench line). f[4] limit was 1 until dcb2d3c (which wrongly flagged about 85% of frames)
+Collector output	out_ring.c: format_frame_json()	Stick line unchanged. Other: {"type":"other","kind":0,"t_ns":N,"b10":N,"raw":"<20 bytes hex>"}. Unknown: {"type":"unknown","t_ns":N,"raw":"..."}. Unknown output is rate-limited: first 32, then every 100th (all are counted). Other0 is always emitted
+Collector stats line	stats.c: stats_print()	Ends with rec other0=N unknown=N stick_variant=N
+rc3_input shared classifier	rc3_input/rc3_nrf_frame.h: rc3_nrf_checksum_ok(), rc3_nrf_is_other0(), rc3_nrf_classify(), enum rc3_rec_t (NONE, STICK, OTHER, UNKNOWN)	Rules 2-5 in one header-only definition. Constants RC3_NRF_OTHER0_*, RC3_NRF_AXIS_MIN/MAX (344/1704). Header comment says to keep these in sync with the collector
+rc3_input decode	rc3_input.c: rc3_decode_nrf_record(), rc3_decode_nrf_frame()	rc3_decode_nrf_frame() returns true only for stick records; for every other result *out is left untouched
+rc3_input state	rc3_input.c: rc3_state_apply() (called by the ptrace worker)	Stick: update channels, t_ns, frame_count. Other/unknown/none: only other_frames / unknown_frames / bad_frames counters change. So rc3_poll() never reports a fresh frame for a non-stick record and the last good values are held
+rc3_input consumers	rc3_driver.c, rc3_proto_map.h	Output only on fresh rc3_poll(); prints rc3_driver: frames= bad= other0= unknown= to stderr on exit
+Stream decoder	gfsk_rc_decode.c (includes rc3_input/rc3_nrf_frame.h)	Skips other0 regardless of -s/-b; prints skipped count on exit. No range check, and still uses sum(f[4..19])
+Offline decoder	decoder.py: is_other0()	Skips other0; prints skipped count to stderr. No range check, and still uses sum(frame[4:])
+Anomaly watcher	anomaly.c/.h	Only sees stick records from parse_nrf_read_buffer(); tests/test_anomaly.c spike frames use in-range values (wheel 364) so they still reach it
+Commit map
+Commit	Content
+3ed4f07, 0e2001b, bc221a5	Anomaly watcher, CLI flags and hooks, CI
+0d246c1	Collector classification (stick / other0 / unknown), new record output, counters, tests
+7be1c0d	rc3_nrf_frame.h, rc3_input decode/apply/counters/tests, rc3_driver stderr counters, gfsk_rc_decode.c and decoder.py skip other0
+dcb2d3c	Collector: f[4] 0..5 signature, wheel range check, test updates (test_anomaly.c spike wheel 300 -> 364)
+e42db6e	rc3_nrf_frame.h: wheel range check; test_wheel_is_range_checked
+How to confirm the implementation matches these notes
+Host test commands and expected results (x86, as run on 2026-12-20)
+sh
+# collector (66 checks)
+gcc -std=gnu11 -O0 -g -Wall -Wextra -Werror -fsanitize=address,undefined -I. \
+  tests/test_duss_tap.c duss_decode.c out_ring.c stats.c anomaly.c proc_stub.c -lm -pthread && ./a.out
+# anomaly (34 checks); needs the decoder, ring and stats sources linked as well
+# rc3_input (76 checks), proto map (12 checks)
+gcc -O0 -g -Wall -Wextra -Werror -fsanitize=address,undefined -Irc3_input \
+  rc3_input/tests/test_rc3_input.c rc3_input/rc3_input.c -lm -pthread && ./a.out
+gcc -std=c11 -O2 -Wall -Wextra -Werror -I. gfsk_rc_decode.c -o gfsk_rc_decode   # build.sh flags
+proc_stub.c in those commands is a local stand-in for proc_lookup.c/ptrace_core.c symbols; in the repo, use the CI job definitions in .github/workflows/ci-tests-and-coverage.yml. Results quoted above are from a sandbox run; CI status was not observed and the aarch64 ptrace worker (#if defined(__aarch64__) in rc3_input.c) is not compiled on the host, so it was only syntax-reviewed (the only host errors with -D__aarch64__ were the expected x86 user_regs_struct.regs ones, none in the edited region).
+
+Test-to-rule map
+Rule or claim	Test (file::function)
+other0 has a valid checksum under 5..19	test_duss_tap.c::test_nrf_classification, test_rc3_input.c::test_other0_never_becomes_channels (both use the real captured frames below)
+other0 is not decoded, counted, and emitted as its own record	test_nrf_classification (collector); JSON line format in test_json_formatting
+other0 never alters consumer state	test_other0_never_becomes_channels (sentinel memcmp), test_state_apply_hides_other_records, test_one_hertz_stream (995 stick frames, 5 other0, roll never leaves 1024)
+Wheel range check	collector test_nrf_signature_and_wheel_range; rc3_input test_wheel_is_range_checked (0, 300, 343, 1705, 2000, 2047 unknown; 344, 364, 1024, 1684, 1704 stick; glitch frame leaves last good wheel)
+f[4] 0..5 are not variants; 6 is	test_nrf_signature_and_wheel_range (collector)
+Unknown output cap (32 then every 100th) and quiet mode	test_nrf_classification
+Bit extraction has no cross-talk	test_decode_and_crosstalk (0/2047 via rc3_nrf_classify, 364/1684 and 1684/364 via the decoder)
+Watcher still works after classification	test_anomaly.c (34 checks)
+Real frames used as fixtures (copy these to re-verify):
+
+Idle stick: 96 14 00 e9 00 02 00 00 00 04 20 5b 00 08 40 00 0c 00 0c 08 (centred 1024/1024/364/1024/1024, f[18]=0c, f[19]=08).
+
+other0: 96 14 00 7e 02 02 00 01 91 90 26 00 00 00 00 00 1c ee 2a 00 (decodes to roll 145; b10 = 0x26 = 38).
+
+Replaying a capture end to end
+sh
+./gfsk_rc_decode -j capture.bin | head                 # no roll==145 lines; stderr reports skipped other0
+python3 decoder.py capture.bin | grep -c '"roll":145'  # expect 0
+Synthetic replay (12 slots of 4096 bytes, frame at 0x20, two of them other0) gave 10 output lines from both tools and none with roll 145.
+
+Re-validating on a new capture
+Run rc3_raw_analyze.py on a fresh --raw-dump and check: record types in section 2/5 of report.md (any type other than the two above means the classifier needs updating), stick frames outside 344..1704: none, and checksum only row of the rule table (other0 wrongly kept should be non-zero only for the checksum-only rule).
+
+Open issues and risks introduced or found here
+Checksum rule inconsistency (confirmed by reading the code, not run on a capture): gfsk_rc_decode.c (calc_checksum, sums from index 4) and decoder.py (sum(frame[4:])) use sum(f[4..19]). That equals the correct stored value plus f[4], so it passes only when f[4]==0. In the 120 s capture that is 125 of 23,609 stick frames (0.5%); by arithmetic these tools would drop the rest unless -b/--include-bad-chk is used. This resolves the "Checksum consistency" open item above with the answer "not consistent". Not fixed yet because test/tests_cross_validate.py (not read) may depend on it.
+
+Range check not applied in gfsk_rc_decode.c / decoder.py: they filter only other0. An unknown record with a valid checksum would still be delivered by them.
+
+Constants are duplicated between duss_tap.h and rc3_nrf_frame.h (and the signature in decoder.py); a header comment is the only guard. A future change must update all three.
+
+Range check is a second line of defence only: a record type that keeps all channels in 344..1704 and is not matched by the other0 signature would still be decoded as sticks. The 120 s capture had none.
+
+stick_variants signature is descriptive, not enforced. It never rejects a frame.
+
+Meaning of f[4] (0..5), f[10] of other0 (6-bit, irregular), f[18]/f[19] bits beyond the documented switches, and the purpose of other0 itself are unknown.
+
+Unexplained: the offset-0 vs 0x20 difference between captures, and the cause of the 161 spacing gaps.
+
+On-device validation pending: the fix has not been confirmed in Doom itself on the goggles; confirm that the 1 Hz jumps are gone and that rc3_driver reports other0 near 1 per second and unknown=0.
+
+Process notes
+Repository directory listings through the connector can return a stale ref; pass an explicit commit sha when checking recently pushed files (seen again on 2026-12-20, where an unpinned listing of duss_ptrace_collector showed pre-anomaly file sizes).
+
+Writing a test fixture to simulate a spike with an out-of-range wheel (value 300) silently stopped working once the wheel was range-checked: 18 anomaly tests failed. When tightening a validity rule, search the existing tests for fixtures that relied on the old looseness.
+
+A first-pass hypothesis from a short idle capture (f[4] 0/1, byte 10 as a counter) was wrong; the 120 s active capture corrected both. Prefer a capture with all controls moving before encoding a guess into a classifier.
