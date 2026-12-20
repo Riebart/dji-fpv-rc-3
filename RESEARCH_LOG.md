@@ -86,7 +86,8 @@ Treat `0x1000` as a **transport/capture cadence**, not a guarantee that every fi
 
 ## 1. Framing & Checksum Baseline
 - Target stream: binary captures from `/dev/slave_nrf52810_rx` structured in `0x1000`-byte slots with `0x96 0x14` (20-byte) RC frames.
-- Checksum rule: `frame[3] == (sum(frame[4:20]) & 0xFF)`.
+- Checksum rule (**corrected, see "Direct `read()` Tap" below**): `frame[3] == (sum(frame[5:20]) & 0xFF)`. `frame[4]` is *not* covered. The original baseline rule below, `sum(frame[4:20])`, was superseded by commit `37d6ca0`.
+- Original (superseded) baseline: `frame[3] == (sum(frame[4:20]) & 0xFF)`.
 - **Lesson learned:** Captures routinely contain a small number of `len=0x14` frames with `chk_ok=False` (roughly 1–3 per ~500 slots). Hard assertions in decoders are unsafe; decoders should skip or flag mismatches via `--strict-chk` / `-s` and `--include-bad-chk` / `-b`.
 
 ## 2. Stick Channel Discovery (`find_bitpacked_axes.py`)
@@ -155,3 +156,71 @@ Bit-toggle maps (`verify_wheel_yaw_packing.py`) resolved the seam:
   - Removed the invalid `${{ runner.tool_cache }}` expression in favor of a workspace-relative `NDK_DIR` (`android-ndk-r27c`).
   - Fixed the `NT_PRSTATUS` compile failure by adding `#include <elf.h>` (with a fallback guard) in `duss_ptrace_tap.c`.
 - **Open risks & next validation:** `PTRACE_SYSCALL` still incurs two stops per traced syscall across the tracee, so 100 Hz pacing/jitter must be bench-verified against bursty `epoll_wait`/`read`/`eventfd` loops; `sendmsg`/`writev` scatter-gather copies and full `/proc/<pid>/task` thread seeding remain future extensions.
+
+## Direct `read()` Tap of `/dev/slave_nrf52810_rx` via `ptrace` (`duss_ptrace_collector --read-nrf`)
+
+### Motivation and hypotheses
+- **H1 – A passive `ptrace` tap can observe NRF frames without consuming them.** Sections 6–7 ruled out a second direct reader (steals/splits frames, starves `dji_gfsk_agent`) and `strace` (about 199 Hz drops to about 20 Hz). Tracing the *consumer's own* `read()` syscalls and copying the returned buffer from its address space avoids both. Status: supported by the live test below; the tap does not issue its own reads on the device.
+- **H2 – Per-stop overhead is small enough not to disturb a ~200 Hz stream.** Status: measured average stop time about 33 µs; worst-case/p99 under load not recorded in this log.
+- **H3 – Only some threads in `dji_gfsk_agent` ever read fd 5, so the others can be detached after a warm-up.** Implemented as `prune_idle_threads()` (detach threads that never issued `read()` on the target fd once at least one sender thread is known). Status: implemented; long-run behavior if the reader thread changes is untested.
+- **H4 – The raw `read()` buffer layout differs from the `0x1000`-slot `cat | xxd` view.** Status: confirmed (below).
+- **H5 – The checksum excludes `frame[4]`.** Status: confirmed by live decoding (below).
+
+### What was built (`duss_ptrace_collector/`)
+Original single-file `duss_ptrace_tap.c` was split into modules: `main.c`, `ptrace_core.c`, `duss_decode.c`, `out_ring.c`, `stats.c`, `proc_lookup.c`, `duss_tap.h`, and `tests/test_duss_tap.c`. Mechanisms carried by the collector:
+- **Target discovery:** `find_pid_by_name()` matches `/proc/<pid>/comm`, falling back to the `/proc/<pid>/cmdline` basename (`comm` is truncated to 15 characters). The NRF fd is found by `readlink` over `/proc/<pid>/fd` for `/dev/slave_nrf52810_rx` (fd `5` on the observed device); the DUSS mailbox is found via `/proc/net/unix` inode lookup.
+- **Attach/seize:** `PTRACE_SEIZE` with `PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACECLONE` for every entry in `/proc/<pid>/task`, then `PTRACE_INTERRUPT`; new clones are picked up through `PTRACE_EVENT_CLONE`.
+- **Syscall direction:** `PTRACE_GET_SYSCALL_INFO` (entry vs exit) with a toggle-based fallback when unsupported, so threads that were mid-syscall at seize time do not desynchronize.
+- **Capture:** at syscall entry record `x8 == __NR_read`, `x0 == target fd`, buffer pointer `x1`, length `x2`; at exit, if the return value is positive, copy `min(ret, len, 64)` bytes with `process_vm_readv()` and fall back to `PTRACE_PEEKDATA` word reads. Scatter-gather payloads (`sendmsg`/`writev`) are handled by `read_tracee_iov_payload()` with an iov-count cap.
+- **Tracee latency:** the tracee is resumed with `PTRACE_SYSCALL` before decoding, stats, or ring pushes, so decoding never extends the stop.
+- **Thread table:** fixed-size table (`MAX_TIDS`) with detached-slot reuse, so thread churn in the tracee does not exhaust it.
+- **Detach/recovery:** `detach_single_tid()` retries up to three rounds (`PTRACE_INTERRUPT`, then up to 50 × 2 ms `waitpid(WNOHANG)`), forwards a pending non-trap signal on detach, and treats `ESRCH`/`ECHILD` as already gone. `detach_all_threads()` runs on shutdown.
+- **Output path:** a bounded ring (`out_ring.c`) with non-blocking push and a drop counter, drained by a separate writer thread, so slow stdout never blocks the tracer. Unit test: the ring holds exactly `OUT_RING_CAP - 1` entries and counts overflow drops.
+- **Stats:** `stats.c` tracks message count, `non_rc_datagrams`, `uint8_t` sequence-gap detection with wraparound (no false gap across 254→255→0→1), min/max inter-arrival `dt`, and jitter.
+
+### Findings
+- **Read geometry:** the frame returned to `dji_gfsk_agent` in the traced `read()` is a 1031-byte read whose `0x96 0x14` frame sits at **offset 0**, not at `+0x20` as in the raw `cat | xxd` slot view. The decoder therefore tries offset `0`, then `+0x20`, then scans for `0x96 0x14`.
+- **Checksum correction:** the valid rule is `frame[3] == sum(frame[5..19]) & 0xFF`. `frame[4]` is excluded. Fix landed in commit `37d6ca0` (supersedes the `frame[4:20]` rule in section 1).
+- **Live result after the fix (5-second run on device):** about **199 Hz**, **995 valid frames**, `other=3` (non-matching reads), `drop_out=0`, average ptrace stop about **33 µs**.
+- **Rate comparison:** about 199 Hz via ptrace tap vs about 20 Hz under `strace` (section 7).
+- **Decoded fields:** five 11-bit LSB-first channels at payload bit offsets 32 (roll), 43 (pitch), 54 (throttle), 65 (yaw), 76 (wheel); raw switch bytes `frame[18]` and `frame[19]`; nominal stick range `364..1684`, center `1024`.
+
+### Tests and experiments run
+- **Host unit tests (`test_duss_tap.c`):** DUSS rejection (short datagram, `0x55` V1 frame, wrong class, wrong sender), DUSS decode and ring capture, alternating `0`/`2047` and inverse patterns to prove zero bit-bleed between channels, NRF decode plus bad-checksum rejection, sequence-gap/wraparound/jitter stats, ring overflow, and `/proc` lookup for missing targets.
+- **Live on-device run** with `--read-nrf` (results above).
+- **Verification gap:** no independent on-device safety guarantee for tracing `dji_gfsk_agent` was established. Overhead was measured only for one 5-second run.
+
+## Embeddable `rc3_input` Module (C/header) and Driver
+
+### Goal
+A small C library for host applications (for example, a Doom port) to poll the latest RC3 state without running the standalone collector. Files: `rc3_input/rc3_input.h/.c` (API, background reader thread, pure decoder), `rc3_input/rc3_proto_map.h` (state → `rc_frame_out_t` and JSONL), `rc3_input/rc3_driver.c` (CLI), `rc3_input/tests/`.
+
+### API
+`rc3_start(cfg)`, `rc3_poll(h, &state)` (non-blocking, returns true when `frame_count` advanced), `rc3_stop(h)`, plus pure `rc3_decode_nrf_frame()` and `rc3_norm_signed()` / `rc3_norm_unit()`. `rc3_state_t` also carries `bad_frames`, `last_stop_ns`, `max_stop_ns`, `attached_tids`.
+
+### Iteration history and lessons
+1. **First version (commit `1271364`) rebuilt the tracer from scratch** and silently dropped hardening that the collector already had. Review found: `waitpid(WNOHANG)` plus a 0.5 ms `nanosleep` (adds up to 500 µs of idle delay per wake-up), no `PTRACE_GET_SYSCALL_INFO`, no `PTRACE_PEEKDATA` fallback, `comm`-only process lookup, no slot reuse in the thread table, no retry if the agent restarts, and no telemetry. **Lesson:** port from the existing implementation instead of rewriting.
+2. **Hardening (commit `6debb15`):** blocking `waitpid(-1, __WALL)` woken by `pthread_kill(SIGUSR1)` on `rc3_stop()`; `PTRACE_GET_SYSCALL_INFO`; `PEEKDATA` fallback; `cmdline` fallback; slot reuse; `auto_retry` loop that re-discovers the process; telemetry fields; tracee resumed before decode/lock.
+3. **Tests and CI (commit `2e1cdba`):** expanded `test_rc3_input.c` to 30 checks (NULL/short/no-SOF rejection, resync at arbitrary offset, `0`/`2047` bit-bleed patterns, normalization clamping, host lifecycle) and added `.github/workflows/ci-tests-and-coverage.yml` (push, pull_request, workflow_dispatch).
+4. **CI failure on first run:** `rc3_driver.c` used `rc_frame_out_t` member names that do not exist (`t_ns`, `sw_r3`, `sw_rsh`, `sw_l3`, `sw_lsh`). The struct in `rc_proto.h` has `seq`, 32-bit `roll/pitch/throttle/yaw/wheel`, `r_3pos_raw`, `r_shoulder`, `l_3pos`, `l_shoulder`, `chk_ok`, `reserved[6]` (40 bytes). **Lesson:** read the shared header before writing code against it, and build every target locally, not just the unit tests.
+5. **Fix (commit `6b9af49`):** `rc3_proto_map.h` maps state to the real struct with the same switch decoding as `gfsk_rc_decode.c` (`r_3pos_raw = sw2 & 0x0c`, `l_3pos = (sw1 & 0x0c) >> 2`, shoulders normalized to 0/1); driver rewritten on top of it; new `test_rc3_proto_map.c` (12 checks, including exact JSON match); CI now also pipes a synthetic 40-byte record into the repo's real `reader.c`.
+
+### Test results (host)
+- `test_rc3_input`: 30 passed, 0 failed. `gcov` on x86 host: 96.00% of 75 lines executed, 100% of branches executed, 74.14% of branches taken at least once.
+- `test_rc3_proto_map`: 12 passed, 0 failed.
+- **Coverage caveat:** the `ptrace` worker is compiled only under `__aarch64__`, so the host coverage figure excludes it. The tracing path itself has no automated test; it is exercised only on-device.
+
+### CI matrix
+Runs on every push and PR: `duss_ptrace_collector` unit tests with `gcov`, `rc3_input` tests with `gcov` (`-Werror`), `rc3_proto_map` tests, host builds of `rc3_driver`, `gfsk_rc_decode`, and `reader`, a reader pipeline check, then an aarch64 Android (NDK `r27c`, API 29) cross-build of `rc3_driver` with artifact upload. Coverage and test results are written to the job summary.
+
+### Open issues and risks (not yet resolved)
+- **Tracer exclusivity:** a thread can have only one tracer. The standalone collector and an embedded `rc3_input` cannot trace the same `dji_gfsk_agent` threads at the same time (`PTRACE_SEIZE` fails). Not yet tested on device.
+- **Permissions:** an embedding app needs `CAP_SYS_PTRACE`/root and a permissive `ptrace_scope`/SELinux policy; behavior under restrictions is untested.
+- **`waitpid(-1)` in a library is invasive:** it can consume exit/stop statuses of unrelated children of the host process. A per-tid `waitpid`, or running the tracer in a helper process, should be evaluated before embedding in an app that spawns children.
+- **Process-wide signal handler:** `rc3_start()` installs a `SIGUSR1` handler to wake the worker; this can conflict with host-app signal use.
+- **Safety/performance claims:** the 33 µs average stop and 199 Hz result come from a single 5-second run on one device; long soak, worst-case latency, and effect on `dji_gfsk_agent` timing are unmeasured.
+- **Checksum consistency:** confirm that every decoder in the repo (`gfsk_rc_decode.c` `calc_checksum`, `decoder.py`, test helpers) uses the `frame[5..19]` rule or is intentionally different for file-based captures.
+
+### Process notes
+- Repository reads through the connector can return an older ref; pass an explicit commit `sha` when checking recently pushed files.
+- Write approvals are bound to exact arguments, so the approved file set must match the intended change.
