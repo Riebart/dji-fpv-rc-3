@@ -29,12 +29,28 @@ jobs:
             -Iduss_ptrace_collector \
             duss_ptrace_collector/tests/test_duss_tap.c \
             duss_ptrace_collector/duss_decode.c \
+            duss_ptrace_collector/anomaly.c \
             duss_ptrace_collector/stats.c \
             duss_ptrace_collector/out_ring.c \
             duss_ptrace_collector/proc_lookup.c \
             -lm -pthread \
             -o build/test_duss_tap
           ./build/test_duss_tap
+
+      - name: Build and run spurious-frame (anomaly) unit tests
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          gcc -O2 -Wall -Wextra -Werror \
+            -Iduss_ptrace_collector \
+            duss_ptrace_collector/tests/test_anomaly.c \
+            duss_ptrace_collector/anomaly.c \
+            duss_ptrace_collector/duss_decode.c \
+            duss_ptrace_collector/stats.c \
+            duss_ptrace_collector/out_ring.c \
+            -lm -pthread \
+            -o build/test_anomaly
+          ./build/test_anomaly
 
   build-android-aarch64:
     runs-on: ubuntu-latest
@@ -84,6 +100,7 @@ jobs:
             duss_ptrace_collector/main.c \
             duss_ptrace_collector/proc_lookup.c \
             duss_ptrace_collector/duss_decode.c \
+            duss_ptrace_collector/anomaly.c \
             duss_ptrace_collector/out_ring.c \
             duss_ptrace_collector/stats.c \
             duss_ptrace_collector/ptrace_core.c \

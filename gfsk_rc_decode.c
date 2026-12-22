@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include "rc_proto.h"
+#include "rc3_input/rc3_nrf_frame.h"
 
 #define SLOT_SIZE 4096u
 #define FRAME_LEN 20u
@@ -19,6 +20,7 @@
 #define BUF_CAP   (SLOT_SIZE * 4u)
 
 static volatile sig_atomic_t g_running = 1;
+static unsigned long long g_other0_skipped = 0;
 
 static void handle_sig(int sig) {
     (void)sig;
@@ -98,6 +100,15 @@ static void process_buffer(
         }
 
         const uint8_t *fr = buf + i;
+
+        /* The non-channel "other0" record shares this envelope; it must never reach a consumer
+         * as channel data, whatever the checksum flags say. */
+        if (rc3_nrf_is_other0(fr)) {
+            g_other0_skipped++;
+            i += FRAME_LEN;
+            continue;
+        }
+
         uint8_t chk_ok = (calc_checksum(fr) == fr[3]) ? 1u : 0u;
 
         if (!chk_ok && strict_chk) {
@@ -145,7 +156,8 @@ static void usage(const char *prog) {
         "  -s           Strict checksum (drop bad checksum frames)\n"
         "  -b           Include bad checksum frames (default drops them)\n"
         "  -t MS        poll() timeout in ms (default: 1000)\n"
-        "  device_path  Defaults to /dev/slave_nrf52810_rx\n",
+        "  device_path  Defaults to /dev/slave_nrf52810_rx\n"
+        "Non-channel 'other0' records are always skipped (count printed to stderr on exit).\n",
         prog
     );
 }
@@ -244,6 +256,10 @@ int main(int argc, char **argv) {
                 }
             }
         }
+    }
+
+    if (g_other0_skipped > 0) {
+        fprintf(stderr, "gfsk_rc_decode: skipped %llu non-channel other0 record(s)\n", g_other0_skipped);
     }
 
     free(ring);
